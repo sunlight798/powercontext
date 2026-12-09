@@ -15,17 +15,19 @@
 """Generic writes remain visible through family reads, tags and publication."""
 
 import asyncio
+import logging
 import sqlite3
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from powercontext.builtin.artifacts.memory import EmbeddingProfile
 from powercontext.builtin.inference import EmbeddingResult, InferenceUnavailableError, InferenceUsage
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
-from powercontext.builtin.persistence.sqlite.topic_memory_index import SQLiteTopicMemoryFTSIndex
+from powercontext.builtin.persistence.statistics import StatisticsRepository
 from powercontext.builtin.persistence.tag_schema import ensure_topic_memory_tag_schema
 from powercontext.builtin.runtime import InferenceConfig, RuntimeConfig
 from powercontext.builtin.runtime.statistics import RelationalScopedStatistics
@@ -49,18 +51,29 @@ class UsageEmbeddings(Embeddings):
         return result.model_copy(update={"usage": InferenceUsage(requests=1, input_tokens=len(texts), output_tokens=0)})
 
 
-def _app(tmp_path, embedding=None, *, embedding_timeout=30.0):
+def _app(
+    tmp_path,
+    embedding=None,
+    *,
+    embedding_timeout=30.0,
+    busy_timeout_ms=5_000,
+    model_usage_write_timeout_seconds=1.0,
+    model_usage_flush_timeout_seconds=0.5,
+):
     return create_server_app(
         settings=ServerSettings(
-            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'topics.db'}"),
-            runtime=RuntimeConfig(artifact_processing_families=()),
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'topics.db'}", busy_timeout_ms=busy_timeout_ms),
+            runtime=RuntimeConfig(
+                artifact_processing_families=(),
+                model_usage_write_timeout_seconds=model_usage_write_timeout_seconds,
+                model_usage_flush_timeout_seconds=model_usage_flush_timeout_seconds,
+            ),
             inference=InferenceConfig(embedding_timeout_seconds=embedding_timeout),
             auth=BearerAuthConfig(enabled=False),
             access=AccessControlConfig(mode="disabled"),
             mcp=McpConfig(enabled=False),
         ),
         embedding_model=embedding,
-        scheduler_path=tmp_path / "scheduler.db",
     )
 
 
@@ -78,6 +91,94 @@ def _create(client, scope, word):
     response = client.post(f"/v1/scopes/{scope}/artifacts", json={"family": "topic-memory", "content": _content(word)})
     assert response.status_code == 201, response.text
     return response
+
+
+@pytest.mark.parametrize("mode", ["text", "hybrid"])
+@pytest.mark.parametrize("floor", [4, 2**63 - 1, 2**63, 10**100], ids=["four", "sqlite-max", "sqlite-overflow", "huge"])
+def test_topic_search_impossible_lexical_floor_keeps_semantic_candidates(tmp_path, mode, floor):
+    embedding = Embeddings() if mode == "hybrid" else None
+    with TestClient(_app(tmp_path, embedding), raise_server_exceptions=False) as client:
+        scope = _scope(client, "impossible-floor")
+        path = f"/v1/scopes/{scope}/artifacts/topic-memory/search"
+        request = {
+            "query": "alpha beta gamma",
+            "mode": mode,
+            "admission": {"lexical_min_matched_terms": floor},
+            "include_scores": True,
+        }
+        empty = client.post(path, json=request)
+        assert empty.status_code == 200, empty.text
+        assert empty.json() == {"results": []}
+
+        topic = _create(client, scope, "alpha beta gamma").json()
+        ordinary = client.post(path, json={"query": "alpha beta gamma", "mode": mode, "include_scores": True})
+        assert ordinary.status_code == 200, ordinary.text
+        assert ordinary.json()["results"][0]["artifact_id"] == topic["artifact_id"]
+        assert {"topic_fts", "detail_fts"} <= ordinary.json()["results"][0]["scores"]["channels"].keys()
+
+        response = client.post(path, json=request)
+        assert response.status_code == 200, response.text
+        if mode == "text":
+            assert response.json() == {"results": []}
+        else:
+            result = response.json()["results"][0]
+            assert result["artifact_id"] == topic["artifact_id"]
+            assert result["content"] == _content("alpha beta gamma")
+            assert set(result["scores"]["channels"]) == {"topic_vector", "detail_vector"}
+
+
+@pytest.mark.parametrize("query", ["alpha", "alpha beta"])
+def test_topic_search_large_floor_preserves_short_query_admission(tmp_path, query):
+    with TestClient(_app(tmp_path)) as client:
+        scope = _scope(client, "short-floor")
+        topic = _create(client, scope, "alpha beta gamma").json()
+        response = client.post(
+            f"/v1/scopes/{scope}/artifacts/topic-memory/search",
+            json={
+                "query": query,
+                "mode": "text",
+                "admission": {"lexical_min_matched_terms": 2**63},
+                "include_scores": True,
+            },
+        )
+        assert response.status_code == 200, response.text
+        result = response.json()["results"][0]
+        assert result["artifact_id"] == topic["artifact_id"]
+        assert set(result["scores"]["channels"]) == {"topic_fts", "detail_fts"}
+
+
+def _topic_embedding_requests(database, scope=None):
+    """Read the recorded topic-memory embedding requests directly from the store."""
+
+    query = (
+        "SELECT coalesce(sum(requests), 0) FROM pc_model_usage_daily "
+        "WHERE purpose = 'topic_memory_indexing' AND operation = 'embedding'"
+    )
+    parameters: tuple[object, ...] = ()
+    if scope is not None:
+        query += " AND scope_id = ?"
+        parameters = (scope,)
+    with sqlite3.connect(database) as connection:
+        return connection.execute(query, parameters).fetchone()[0]
+
+
+async def _await_usage_record(database, scope, write_budget, *, minimum_requests=1):
+    """Wait until at least the requested number of usage requests is visible.
+
+    A visible row means the recorder's transaction committed, so it no longer
+    holds SQLite's write lock. A later write that upgrades from a read does not
+    consult the busy handler and fails immediately instead of waiting, so a
+    health check issued while that write is still in flight measures contention
+    rather than the runtime's health.
+
+    The window must exceed the recorder's own write budget: a record that
+    consumes its whole budget commits late but still commits, and a window
+    smaller than the budget would report a healthy runtime as wedged.
+    """
+
+    async with asyncio.timeout(write_budget + 5):
+        while _topic_embedding_requests(database, scope) < minimum_requests:  # noqa: ASYNC110 - bounded observation of committed database state
+            await asyncio.sleep(0.02)
 
 
 @pytest.mark.parametrize("vector", [False, True])
@@ -120,6 +221,7 @@ def test_topic_lifecycle_tags_filtered_pages_and_publication_survive_restart(tmp
         )
         _create(client, scope, "unmatched")
         listing = f"/v1/scopes/{scope}/artifacts/topic-memory"
+        assert client.get(listing, params={"limit": 101}).status_code == 400
         first = client.get(listing, params={"tag": "CHOSEN", "limit": 1}).json()
         assert first["next_cursor"] and len(first["items"]) == 1
         assert first["items"][0]["artifact_id"] == second.json()["artifact_id"]
@@ -239,9 +341,30 @@ def test_valid_emoji_and_punctuation_content_has_empty_lexical_projection(tmp_pa
         assert exact.status_code == 200 and exact.json()["title"] == "😀"
 
 
+def test_consecutive_manual_replaces_link_only_the_previous_revision(tmp_path):
+    with TestClient(_app(tmp_path)) as client:
+        scope = _scope(client, "lineage")
+        response = _create(client, scope, "amber")
+        path = response.headers["Location"]
+        artifact_id = response.json()["artifact_id"]
+        for word in ("cobalt", "silver", "zircon"):
+            previous = response.json()["revision"]
+            response = client.put(
+                path, headers={"If-Match": response.headers["ETag"]}, json={"content": _content(word)}
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["artifacts"] == [
+                {"family": "topic-memory", "artifact_id": artifact_id, "revision": previous}
+            ]
+            assert len(response.json()["sources"]) == 1
+        exact = [client.get(f"{path}/revisions/{revision}").json()["artifacts"] for revision in (1, 2, 3, 4)]
+        assert [[ref["revision"] for ref in refs] for refs in exact] == [[], [1], [2], [3]]
+
+
 def test_write_embeddings_are_attributed_to_the_operation_scope(tmp_path):
     embedding = UsageEmbeddings()
-    with TestClient(_app(tmp_path, embedding)) as client:
+    # Check attribution, not how quickly a loaded runner can persist telemetry.
+    with TestClient(_app(tmp_path, embedding, model_usage_write_timeout_seconds=30.0)) as client:
         source, target = _scope(client, "usage-source"), _scope(client, "usage-target")
         created = _create(client, source, "create")
         path = created.headers["Location"]
@@ -275,10 +398,11 @@ def test_write_embeddings_are_attributed_to_the_operation_scope(tmp_path):
 
 
 def test_statistics_outage_does_not_block_topic_memory_writes(tmp_path, monkeypatch):
-    async def fail_record(*args, **kwargs):
+    async def fail_record(repository, connection, *args):
         raise RuntimeError("injected statistics storage failure")  # noqa: TRY003
 
-    monkeypatch.setattr(RelationalScopedStatistics, "record", fail_record)
+    # The runtime-owned recorder owns this call, so it is where an outage lands.
+    monkeypatch.setattr(StatisticsRepository, "record", fail_record)
     embedding = UsageEmbeddings()
     with TestClient(_app(tmp_path, embedding)) as client:
         source, target = _scope(client, "statistics-source"), _scope(client, "statistics-target")
@@ -303,6 +427,376 @@ def test_statistics_outage_does_not_block_topic_memory_writes(tmp_path, monkeypa
         assert client.get(path).json()["content"] == _content("replace")
         target_ref = published.json()["target"]["artifact"]
         assert client.get(f"/v1/scopes/{target}/artifacts/topic-memory/{target_ref['artifact_id']}").status_code == 200
+
+
+@pytest.mark.parametrize("operation", ["create", "replace", "publish"])
+def test_usage_lock_wait_does_not_expire_successful_topic_embedding(tmp_path, monkeypatch, operation):
+    """A competing writer must not fail the write nor spend the embedding deadline.
+
+    Usage is best-effort, and this holds SQLite's write lock for as long as the
+    recorder is willing to wait, so that one record may legitimately be dropped.
+    What must hold is that the business write still succeeds with exactly one
+    model call, and that the recorder keeps accounting once the contender is gone.
+    """
+
+    class CountedEmbeddings(UsageEmbeddings):
+        completed_calls = 0
+
+        async def embed(self, texts, /):
+            result = await super().embed(texts)
+            self.completed_calls += 1
+            return result
+
+    embedding = CountedEmbeddings()
+    original = StatisticsRepository.record
+
+    async def locked_record(repository, connection, *args):
+        """Keep a competing writer on the lock for the whole recorder attempt."""
+
+        async with connection.engine.connect() as locker:
+            await locker.exec_driver_sql("BEGIN IMMEDIATE")
+            try:
+                return await original(repository, connection, *args)
+            finally:
+                await locker.rollback()
+
+    with TestClient(_app(tmp_path, embedding, embedding_timeout=0.1, busy_timeout_ms=300)) as client:
+        source, target = _scope(client, "usage-lock-source"), _scope(client, "usage-lock-target")
+        initial = None
+        if operation != "create":
+            initial = _create(client, source, "original")
+        embedding.completed_calls = 0
+        with monkeypatch.context() as injected:
+            injected.setattr(StatisticsRepository, "record", locked_record)
+            if operation == "create":
+                response = client.post(
+                    f"/v1/scopes/{source}/artifacts", json={"family": "topic-memory", "content": _content("updated")}
+                )
+            elif operation == "replace":
+                assert initial is not None
+                response = client.put(
+                    initial.headers["Location"],
+                    headers={"If-Match": initial.headers["ETag"]},
+                    json={"content": _content("updated")},
+                )
+            else:
+                assert initial is not None
+                ref = {key: initial.json()[key] for key in ("family", "artifact_id", "revision")}
+                response = client.post(
+                    "/v1/artifact-publications",
+                    json={
+                        "source": {"scope_id": source, "artifact": ref},
+                        "target_scope_id": target,
+                        "idempotency_key": "usage-lock-publish",
+                    },
+                )
+        assert response.status_code == (200 if operation == "replace" else 201), response.text
+        assert embedding.completed_calls == 1
+        if operation == "publish":
+            ref = response.json()["target"]["artifact"]
+            saved = client.get(f"/v1/scopes/{target}/artifacts/topic-memory/{ref['artifact_id']}")
+            assert saved.json()["content"] == _content("original")
+        else:
+            saved = client.get(f"/v1/scopes/{source}/artifacts/topic-memory/{response.json()['artifact_id']}")
+            assert saved.json()["content"] == _content("updated")
+        # A statistics read drains the accepted prefix after the contender is
+        # gone; ordinary writes no longer wait for accounting to catch up.
+        _create(client, source, "accounting-recovered")
+        statistics = client.post("/v1/stats", json={"selection": {"mode": "exact", "scope_ids": [source]}})
+        assert statistics.status_code == 200, statistics.text
+        assert _topic_embedding_requests(tmp_path / "topics.db", source) >= 1
+
+
+@pytest.mark.parametrize("flush_timeout", [0.05, 30.0])
+def test_stalled_usage_write_does_not_delay_or_fail_the_topic_write(tmp_path, monkeypatch, flush_timeout):
+    """Usage recording is best-effort and runs outside the request's own path.
+
+    The recorder is blocked on its own write here. That must not delay or fail
+    the business write, and must not turn a completed model call into a failure.
+    """
+
+    async def scenario():
+        release = asyncio.Event()
+        entered = asyncio.Event()
+        settled = asyncio.Event()
+        cancelled = asyncio.Event()
+        original = StatisticsRepository.record
+
+        async def stalled_record(repository, connection, *args):
+            entered.set()
+            try:
+                await release.wait()
+                return await original(repository, connection, *args)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            finally:
+                settled.set()
+
+        def assert_usage_is_still_held():
+            assert not release.is_set()
+            if flush_timeout == 30.0:
+                assert not cancelled.is_set(), "Usage recording expired before the business response"
+                assert not settled.is_set()
+
+        # This test stalls the recorder itself, so the budget must stay far beyond
+        # the hold: a record dropped for spending its budget is never entered.
+        app = _app(
+            tmp_path,
+            UsageEmbeddings(),
+            model_usage_write_timeout_seconds=30.0,
+            model_usage_flush_timeout_seconds=flush_timeout,
+        )
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            created_scope = await client.post(
+                "/v1/scopes", json={"title": "Stalled", "summary": "Stalled", "idempotency_key": "stalled"}
+            )
+            scope = created_scope.json()["scope_id"]
+            path = f"/v1/scopes/{scope}/artifacts"
+            payload = {"family": "topic-memory", "content": _content("stalled")}
+            with monkeypatch.context() as injected:
+                injected.setattr(StatisticsRepository, "record", stalled_record)
+                writing = asyncio.create_task(client.post(path, json=payload))
+                try:
+                    # Observe completion before either long accounting budget can
+                    # expire, while the events prove the recorder is still held.
+                    # This test watchdog is not a business-response latency SLA.
+                    async with asyncio.timeout(15):
+                        await entered.wait()
+                        response = await writing
+                        assert response.status_code == 201, response.text
+                        assert_usage_is_still_held()
+                        captured = await client.post(
+                            "/v1/sources/content",
+                            json={"scope_id": scope, "source_id": "available", "content": "Still available"},
+                        )
+                        assert captured.status_code == 202, captured.text
+                        assert_usage_is_still_held()
+                        searched = await client.post(
+                            "/v1/atomic-memory/search",
+                            json={"scope_id": scope, "query": "Still available", "mode": "text"},
+                        )
+                        assert searched.status_code == 200, searched.text
+                        assert_usage_is_still_held()
+                    reading = asyncio.create_task(
+                        client.post("/v1/stats", json={"selection": {"mode": "exact", "scope_ids": [scope]}})
+                    )
+                    if flush_timeout == 30.0:
+                        await asyncio.sleep(0.05)
+                        assert not reading.done()
+                        release.set()
+                    statistics = await asyncio.wait_for(reading, 5)
+                    assert statistics.status_code == 200, statistics.text
+                    assert statistics.json()["usage"]["totals"]["embedding"]["requests"] == int(release.is_set())
+                    release.set()
+                finally:
+                    release.set()
+                    if not writing.done():
+                        writing.cancel()
+                    await asyncio.gather(writing, return_exceptions=True)
+            assert len((await client.get(path + "/topic-memory")).json()["items"]) == 1
+            await _await_usage_record(tmp_path / "topics.db", scope, 30.0)
+            assert (await client.post(path, json=payload)).status_code == 201
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_writes_under_a_held_writer_lock_keep_every_usage_record(tmp_path):
+    """The issue's own setting: concurrent scopes plus a competing writer holding the lock.
+
+    Concurrency alone does not reproduce the report, because an in-memory model
+    yields no long await. The lock has to be held across the requests, which is
+    what a slow generation or embedding call does in a real deployment.
+
+    The budgets must stay ordered, or the test measures the wrong thing:
+
+        embedding timeout  <  lock hold  <  busy timeout
+                            lock hold  <  record write budget
+
+    Holding the lock past the busy timeout fails the *business* write on its own
+    terms, which has nothing to do with accounting; holding it below the embedding
+    timeout leaves the original defect unexercised; holding it past the recorder's
+    own write budget lets a record be dropped before the final count is read.
+    """
+
+    writes = 6
+    embedding_timeout = 0.2
+    lock_hold_seconds = 0.6
+    busy_timeout_ms = 2_000
+    # Observe healthy accounting through contention, as in the stalled-write
+    # cancellation case. The model, lock-hold and business-write budgets stay short.
+    record_write_budget = 30.0
+
+    async def scenario():
+        app = _app(
+            tmp_path,
+            UsageEmbeddings(),
+            embedding_timeout=embedding_timeout,
+            busy_timeout_ms=busy_timeout_ms,
+            model_usage_write_timeout_seconds=record_write_budget,
+        )
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            created_scope = await client.post(
+                "/v1/scopes", json={"title": "Concurrent", "summary": "Concurrent", "idempotency_key": "concurrent"}
+            )
+            scope = created_scope.json()["scope_id"]
+            path = f"/v1/scopes/{scope}/artifacts"
+            payloads = [{"family": "topic-memory", "content": _content(f"c{index}")} for index in range(writes)]
+            holder = sqlite3.connect(tmp_path / "topics.db")
+            try:
+                holder.execute("BEGIN IMMEDIATE")
+                holder.execute("SELECT * FROM pc_scopes").fetchall()
+
+                async def release_later() -> None:
+                    await asyncio.sleep(lock_hold_seconds)
+                    holder.rollback()
+
+                releasing = asyncio.create_task(release_later())
+                responses = await asyncio.gather(*(client.post(path, json=payload) for payload in payloads))
+                await releasing
+            finally:
+                holder.rollback()
+                holder.close()
+            assert [response.status_code for response in responses] == [201] * writes
+
+    asyncio.run(scenario())
+
+    # Drain at shutdown: the competing lock can outlast a request's flush
+    # checkpoint, but must end inside the recorder's write budget.
+    # Every accepted record must be present once contention ends.
+    assert _topic_embedding_requests(tmp_path / "topics.db") == writes
+
+
+def test_usage_write_failure_logs_no_traceback_and_keeps_the_round(tmp_path, monkeypatch, caplog):
+    """Request 1 of the issue: the reported traceback is gone and the round survives."""
+
+    async def fail_record(repository, connection, *args):
+        raise OperationalError("INSERT INTO pc_model_usage_daily", {}, Exception("database is locked"))  # noqa: TRY003
+
+    monkeypatch.setattr(StatisticsRepository, "record", fail_record)
+    with caplog.at_level(logging.DEBUG), TestClient(_app(tmp_path, UsageEmbeddings())) as client:
+        scope = _scope(client, "outage-round")
+        created = _create(client, scope, "survives")
+        assert created.status_code == 201, created.text
+        saved = client.get(f"/v1/scopes/{scope}/artifacts/topic-memory/{created.json()['artifact_id']}")
+        assert saved.json()["content"] == _content("survives")
+
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+@pytest.mark.parametrize("record_fails", [False, True], ids=["normal", "storage-failure"])
+def test_cancelling_a_statistics_read_during_a_stalled_usage_write_leaves_the_runtime_healthy(
+    tmp_path, monkeypatch, record_fails
+):
+    """Cancellation may lose a usage record, but later work must still be recorded."""
+
+    async def scenario():
+        release = asyncio.Event()
+        entered = asyncio.Event()
+        failed = asyncio.Event()
+        settled = asyncio.Event()
+        original_record = StatisticsRepository.record
+        flushing = asyncio.Event()
+        original_flush = RelationalScopedStatistics.flush_accounting
+        record_write_budget = 30.0
+
+        async def observed_flush(statistics):
+            flushing.set()
+            await original_flush(statistics)
+
+        async def stalled_record(repository, connection, *args):
+            entered.set()
+            try:
+                await release.wait()
+                if record_fails:
+                    failed.set()
+                    raise ValueError("injected closed usage connection")  # noqa: TRY003
+                return await original_record(repository, connection, *args)
+            finally:
+                settled.set()
+
+        # Cancelling an await does not end SQLite's native busy-handler wait.
+        # Keep that wait below the cancellation assertion's five-second bound.
+        app = _app(
+            tmp_path,
+            UsageEmbeddings(),
+            busy_timeout_ms=100,
+            model_usage_write_timeout_seconds=record_write_budget,
+            model_usage_flush_timeout_seconds=record_write_budget,
+        )
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            created_scope = await client.post(
+                "/v1/scopes", json={"title": "Cancelled", "summary": "Cancelled", "idempotency_key": "cancelled"}
+            )
+            assert created_scope.status_code == 201, created_scope.text
+            scope = created_scope.json()["scope_id"]
+            path = f"/v1/scopes/{scope}/artifacts"
+            payload = {"family": "topic-memory", "content": _content("cancelled")}
+            with monkeypatch.context() as injected:
+                injected.setattr(StatisticsRepository, "record", stalled_record)
+                injected.setattr(RelationalScopedStatistics, "flush_accounting", observed_flush)
+                stats_payload = {"selection": {"mode": "exact", "scope_ids": [scope]}}
+                pending = None
+                try:
+                    # Setup has no response-time SLA. Observe the business write
+                    # before accounting can expire, with the recorder still held.
+                    async with asyncio.timeout(15):
+                        created = await client.post(path, json=payload)
+                        assert created.status_code == 201, created.text
+                        await entered.wait()
+                    assert not release.is_set()
+                    assert not settled.is_set(), "Usage recording ended before the cancellation scenario"
+                    pending = asyncio.create_task(client.post("/v1/stats", json=stats_payload))
+                    # Statistics reads still wait for their accepted prefix;
+                    # cancelling the reader must not cancel the owned recorder.
+                    await asyncio.wait_for(asyncio.gather(entered.wait(), flushing.wait()), 5)
+                    assert not pending.done()
+                    pending.cancel()
+                    done, _ = await asyncio.wait({pending}, timeout=5)
+                    assert pending in done, "cancelled request did not finish"
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                finally:
+                    release.set()
+                    if pending is not None:
+                        if not pending.done():
+                            pending.cancel()
+                        done, _ = await asyncio.wait({pending}, timeout=5)
+                        assert pending in done, "request cleanup did not finish"
+                        await asyncio.gather(pending, return_exceptions=True)
+                drained = await asyncio.wait_for(client.post("/v1/stats", json=stats_payload), record_write_budget + 5)
+                assert drained.status_code == 200, drained.text
+            assert failed.is_set() == record_fails
+            if not record_fails:
+                await _await_usage_record(tmp_path / "topics.db", scope, record_write_budget)
+                assert _topic_embedding_requests(tmp_path / "topics.db", scope) == 1
+            listed = await client.get(path + "/topic-memory")
+            assert listed.status_code == 200, listed.text
+            assert len(listed.json()["items"]) == 1
+            artifact_id = listed.json()["items"][0]["artifact_id"]
+            saved = await client.get(f"{path}/topic-memory/{artifact_id}")
+            assert saved.status_code == 200, saved.text
+            assert saved.json()["content"] == payload["content"]
+            previous_requests = _topic_embedding_requests(tmp_path / "topics.db", scope)
+            recovered = await client.post(path, json={"family": "topic-memory", "content": _content("recovered")})
+            assert recovered.status_code == 201, recovered.text
+            saved = await client.get(recovered.headers["Location"])
+            assert saved.status_code == 200, saved.text
+            assert saved.json()["content"] == _content("recovered")
+            await _await_usage_record(
+                tmp_path / "topics.db", scope, record_write_budget, minimum_requests=previous_requests + 1
+            )
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("topic_family", [False, True])
@@ -340,23 +834,26 @@ def test_legacy_tags_survive_transactional_upgrade_and_repeated_startup(tmp_path
     class InterruptedUpgrade(Exception):
         pass
 
-    async def interrupted_upgrade():
+    async def upgrade(*, interrupt=False):
         engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
         try:
-            with pytest.raises(InterruptedUpgrade):
-                async with engine.begin() as connection:
-                    await ensure_topic_memory_tag_schema(connection)
+            async with engine.begin() as connection:
+                await ensure_topic_memory_tag_schema(connection)
+                if interrupt:
                     raise InterruptedUpgrade
         finally:
             await engine.dispose()
 
-    asyncio.run(interrupted_upgrade())
+    with pytest.raises(InterruptedUpgrade):
+        asyncio.run(upgrade(interrupt=True))
     with sqlite3.connect(database) as connection:
         assert (
             "ck_pc_artifact_tags_family"
             in connection.execute("SELECT sql FROM sqlite_master WHERE name = 'pc_artifact_tags'").fetchone()[0]
         )
         assert connection.execute("SELECT * FROM pc_artifact_tags").fetchall() == rows
+    # Repair the isolated legacy constraint before normal Server admission.
+    asyncio.run(upgrade())
     configuration_tags = {}
     for restart in range(2):
         with TestClient(_app(tmp_path)) as client:
@@ -468,7 +965,7 @@ def test_prepared_replace_rechecks_head_and_publication_races_are_idempotent(tmp
     asyncio.run(scenario())
 
 
-def test_index_failure_rolls_back_create_replace_and_publication(tmp_path, monkeypatch):
+def test_index_failure_rolls_back_create_replace_and_publication(tmp_path):
     with TestClient(_app(tmp_path), raise_server_exceptions=False) as client:
         source, target = _scope(client, "atomic-source"), _scope(client, "atomic-target")
         created = _create(client, source, "original")
@@ -479,16 +976,13 @@ def test_index_failure_rolls_back_create_replace_and_publication(tmp_path, monke
             "target_scope_id": target,
             "idempotency_key": "atomic",
         }
-        original = SQLiteTopicMemoryFTSIndex.replace
-
-        async def fail_after_index_write(self, *args, **kwargs):
-            await original(self, *args, **kwargs)
-            raise RuntimeError("injected index storage failure")  # noqa: TRY003
-
         with sqlite3.connect(tmp_path / "topics.db") as connection:
             source_count = connection.execute("SELECT count(*) FROM pc_sources").fetchone()[0]
-        with monkeypatch.context() as patch:
-            patch.setattr(SQLiteTopicMemoryFTSIndex, "replace", fail_after_index_write)
+            connection.execute(
+                "CREATE TRIGGER reject_topic_projection BEFORE INSERT ON pc_topic_memory_active_topics "
+                "BEGIN SELECT RAISE(ABORT, 'index storage failure'); END"
+            )
+        try:
             failed_create = client.post(
                 f"/v1/scopes/{source}/artifacts", json={"family": "topic-memory", "content": _content("failed")}
             )
@@ -500,6 +994,9 @@ def test_index_failure_rolls_back_create_replace_and_publication(tmp_path, monke
                 == 500
             )
             assert client.post("/v1/artifact-publications", json=request).status_code == 500
+        finally:
+            with sqlite3.connect(tmp_path / "topics.db") as connection:
+                connection.execute("DROP TRIGGER reject_topic_projection")
         assert client.get(path).json()["content"] == _content("original")
         assert len(client.get(path + "/revisions").json()["items"]) == 1
         assert len(client.get(f"/v1/scopes/{source}/artifacts/topic-memory").json()["items"]) == 1
@@ -527,3 +1024,19 @@ def test_manual_embedding_obeys_configured_timeout_without_writing(tmp_path):
         assert failed.status_code == 503, failed.text
         assert client.get(f"/v1/scopes/{scope}/artifacts/topic-memory").json()["items"] == []
         _create(client, scope, "recovered")
+
+
+def test_direct_topic_writes_keep_structural_validation_for_literal_templates(tmp_path):
+    content = {
+        "title": "T-19",
+        "summary": "S-19 coordinated without merging historical identities.",
+        "detail": "D-19 coordinated detail preserving distinct historical identity.",
+    }
+    with TestClient(_app(tmp_path)) as client:
+        scope = _scope(client, "literal-template")
+        created = client.post(f"/v1/scopes/{scope}/artifacts", json={"family": "topic-memory", "content": content})
+        assert created.status_code == 201, created.text
+        artifact_id = created.json()["artifact_id"]
+        exact = client.get(f"/v1/scopes/{scope}/artifacts/topic-memory/{artifact_id}/revisions/1")
+        assert exact.status_code == 200, exact.text
+        assert exact.json()["content"] == content

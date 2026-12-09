@@ -39,6 +39,32 @@ from tests.builtin.persistence.contract import SOURCE_ADAPTERS, NoteSource
 BINDING = "topic-memory-source-window"
 
 
+def test_dirty_batches_preserve_scope_binding_and_increment_boundaries() -> None:
+    async def scenario() -> None:
+        intents = ArtifactProcessingIntentRepository()
+        async with (
+            SQLiteProfile.open(SQLiteConfig(), tables=SHARED_TABLES) as profile,
+            profile.database.transaction() as connection,
+        ):
+            for scope_id in ("scope-a", "scope-b"):
+                await intents.mark_dirty_many(connection, scope_id, (BINDING, "other-binding"), increment=2)
+            await intents.mark_dirty_many(connection, "scope-a", (BINDING, BINDING), increment=3)
+            await intents.mark_dirty_many(connection, "scope-b", ("other-binding",), increment=5)
+            await intents.mark_dirty_many(connection, "scope-a", (), increment=7)
+            for scope_id, binding, expected in (
+                ("scope-a", BINDING, 5),
+                ("scope-a", "other-binding", 2),
+                ("scope-b", BINDING, 2),
+                ("scope-b", "other-binding", 7),
+            ):
+                stored = await intents.load(connection, scope_id, binding)
+                assert stored is not None
+                assert stored.dirty_generation == expected
+                assert stored.requested_generation == stored.clean_generation == stored.handled_generation == 0
+
+    asyncio.run(scenario())
+
+
 def test_late_requests_and_dirty_survive_partial_and_duplicate_acknowledgement() -> None:
     async def scenario() -> None:
         intents = ArtifactProcessingIntentRepository()
@@ -193,5 +219,34 @@ def test_sqlite_fence_lock_serializes_worker_commit_and_term_replacement(tmp_pat
                 async with worker_profile.database.transaction() as connection:
                     scopes = tuple(await connection.scalars(select(SOURCE_JOURNAL_HEADS_TABLE.c.scope_id)))
                     assert scopes == ("commit",)
+
+    asyncio.run(scenario())
+
+
+def test_runtime_requires_explicit_counter_migration_without_changing_pending_work(tmp_path):
+    import sqlite3
+
+    from powercontext.builtin.persistence.dream_schema import DreamSchemaNotReadyError
+    from powercontext.builtin.runtime.composition import open_builtin_contexts
+    from powercontext.builtin.runtime.config import BuiltinConfig
+
+    async def scenario():
+        path = tmp_path / "upgrade.db"
+        config = BuiltinConfig(database=SQLiteConfig(url=f"sqlite+aiosqlite:///{path}"))
+        async with open_builtin_contexts(config) as contexts, contexts.database.transaction() as connection:
+            await ArtifactProcessingIntentRepository().request(connection, "upgrade", BINDING)
+            await connection.exec_driver_sql(
+                "ALTER TABLE pc_artifact_processing_intents DROP COLUMN consecutive_dream_attempts"
+            )
+        with sqlite3.connect(path) as connection:
+            before = tuple(connection.iterdump())
+        with pytest.raises(DreamSchemaNotReadyError, match="migration_required"):
+            async with open_builtin_contexts(config):
+                pytest.fail("Pending work needs explicit migration")
+        with sqlite3.connect(path) as connection:
+            assert tuple(connection.iterdump()) == before
+            assert connection.execute(
+                "SELECT requested_generation FROM pc_artifact_processing_intents WHERE scope_id='upgrade'"
+            ).fetchone() == (1,)
 
     asyncio.run(scenario())

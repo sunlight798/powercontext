@@ -14,25 +14,33 @@
  * limitations under the License.
  */
 
+import { MEMORY_PROTOCOL_RECOVERY } from './memory-compatibility.ts'
 import type { JsonObject, PowerContextClient } from './client.ts'
 import { InvalidResponseError, ServerResponseError, UnknownOperationError } from './errors.ts'
 import { OPERATIONS, type OperationId } from './operations.generated.ts'
-import { containsSecret } from './secrets.ts'
+import { MemoryOperationError, requestMemoryOperation } from './memory-operations.ts'
+import { containsSecret } from './prompt-privacy.ts'
 
 export interface ToolResult {
   ok: boolean
   code?: string
   message?: string
+  recovery?: string
   status?: number
   request_id?: string
+  etag?: string
   data?: unknown
 }
 
 const WRITE_OPERATIONS = new Set<OperationId>([
   'remember_memory',
   'capture_content_source',
+  'capture_working_note',
+  'record_task_outcome',
   'revise_memory_entry',
   'retire_memory_entry',
+  'replace_artifact',
+  'change_atomic_memory_lifecycle',
   'activate_handoff',
   'commit_handoff',
   'generate_experience',
@@ -50,7 +58,12 @@ function hasSecret(value: unknown): boolean {
 }
 
 function errorResult(error: unknown): ToolResult {
+  if (error instanceof MemoryOperationError) return { ok: false, code: error.code, message: error.message }
   if (error instanceof ServerResponseError) {
+    if (error.statusCode === 422 && error.code === 'legacy_memory_operation_unsupported') return {
+      ok: false, code: error.code, message: 'This request uses the unsupported legacy Memory collection protocol.',
+      recovery: MEMORY_PROTOCOL_RECOVERY, status: 422, request_id: error.requestId,
+    }
     if (error.statusCode === 401) {
       return { ok: false, code: 'authentication_failed', message: 'PowerContext authentication failed.', status: 401 }
     }
@@ -76,6 +89,15 @@ function errorResult(error: unknown): ToolResult {
   return { ok: false, code: 'unavailable', message: 'PowerContext is unavailable; continue the task.' }
 }
 
+export function scopedPayload(operationId: OperationId, payload: JsonObject, scopeId: string): JsonObject {
+  const mode = OPERATIONS[operationId].scopeMode
+  return mode === 'selection'
+    ? { ...payload, selection: { mode: 'exact', scope_ids: [scopeId] } }
+    : mode === 'current' || operationId === 'get_atomic_memory_state'
+      ? { ...payload, scope_id: scopeId }
+      : payload
+}
+
 export async function invokeOperation(
   client: PowerContextClient,
   operationId: OperationId,
@@ -83,18 +105,15 @@ export async function invokeOperation(
   scopeId: string,
   signal?: AbortSignal,
 ): Promise<ToolResult> {
-  const mode = OPERATIONS[operationId].scopeMode
-  const body = mode === 'selection'
-    ? { ...payload, selection: { mode: 'exact', scope_ids: [scopeId] } }
-    : mode === 'current'
-      ? { ...payload, scope_id: scopeId }
-      : payload
+  const body = scopedPayload(operationId, payload, scopeId)
   if (operationMutates(operationId) && hasSecret(body)) {
     return { ok: false, code: 'secret_rejected', message: 'Refused to send secret-like content to PowerContext.' }
   }
   try {
-    const result = await client.request(operationId, body, signal)
-    return { ok: true, status: result.status, request_id: result.requestId, data: result.value }
+    const memory = await requestMemoryOperation(client, operationId, body, scopeId, signal)
+    const result = memory ?? await client.request(operationId, body, signal)
+    return { ok: true, status: result.status, request_id: result.requestId,
+      ...(result.etag === undefined ? {} : { etag: result.etag }), data: result.value }
   } catch (error) {
     return errorResult(error)
   }

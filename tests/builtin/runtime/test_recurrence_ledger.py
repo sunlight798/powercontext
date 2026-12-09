@@ -23,7 +23,8 @@ from __future__ import annotations
 
 import asyncio
 
-from sqlalchemy import insert
+import pytest
+from sqlalchemy import event, insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from powercontext.artifacts import ArtifactRef
@@ -35,6 +36,7 @@ from powercontext.builtin.artifacts.experience.models import (
     FailureVerification,
     RepairSurface,
 )
+from powercontext.builtin.artifacts.experience.recurrence import signature_key
 from powercontext.builtin.artifacts.handoff import Handoff
 from powercontext.builtin.artifacts.handoff.models import (
     HandoffArtifactCitation,
@@ -229,10 +231,6 @@ async def _window(
     return await sources.list_window(connection, SCOPE, after=after, through=through)
 
 
-async def _missing_memory(*_args, **_kwargs):
-    raise AssertionError("recurrence tests do not resolve memory citations")  # noqa: TRY003
-
-
 def _ledger(database, sources, artifacts, repository) -> RelationalRecurrenceLedger:
     return RelationalRecurrenceLedger(
         database=database,
@@ -244,7 +242,6 @@ def _ledger(database, sources, artifacts, repository) -> RelationalRecurrenceLed
             scope_id=SCOPE,
             sources=sources,
             artifacts=artifacts,
-            memory_reader=_missing_memory,
         ),
     )
 
@@ -606,11 +603,92 @@ def test_receipt_pointing_to_missing_handoff_does_not_fallback_to_scope_heads() 
     asyncio.run(scenario())
 
 
-def test_the_ledger_module_performs_no_read_path_instrumentation() -> None:
-    """The write path must stay out of retrieval: only this module may append."""
+def test_effectiveness_reads_back_what_one_window_records() -> None:
+    """The projection must count the events the incubation window really writes.
 
-    from pathlib import Path
+    Five linked Task Outcomes recall the same Experience: three fail (the cue
+    recurs) and two succeed with a proven condition and a passed check. The
+    window therefore writes five ``selected``, three ``recurred``, and two
+    ``avoided`` events, and the projection must read exactly that back.
+    """
 
-    source = Path("src/powercontext/builtin/artifacts/experience/recurrence.py").read_text(encoding="utf-8")
-    for forbidden in ("sqlalchemy", "AsyncConnection", "Repository"):
-        assert forbidden not in source, forbidden
+    async def scenario() -> None:
+        async with SQLiteProfile.open(
+            SQLiteConfig(), tables=SCOPE_TABLES + SHARED_TABLES + RECURRENCE_TABLES
+        ) as profile:
+            sources = SourceRepository((CONTENT_SOURCE_ADAPTER,))
+            repository = RecurrenceRepository()
+            async with profile.database.transaction() as connection:
+                await _seed_scope(connection)
+                artifacts = await _seed_artifacts(connection, sources)
+                await _add_receipt(sources, connection)
+                outcomes = (
+                    _failed_outcome(),
+                    _failed_outcome(),
+                    _failed_outcome(),
+                    _passed_outcome(),
+                    _passed_outcome(),
+                )
+                for index, outcome in enumerate(outcomes, start=1):
+                    await _add_source(sources, connection, f"outcome-{index:02d}", outcome.model_dump_json())
+
+            async with profile.database.transaction() as connection:
+                rows = await _window(sources, connection, after=1)
+                ledger = _ledger(profile.database, sources, artifacts, repository)
+                await ledger.record_window(connection, rows)
+                projection = await ledger.effectiveness(connection, EXPERIENCE_REF, signature_key(CUE))
+
+        assert (projection.selected, projection.recurred, projection.avoided) == (5, 3, 2)
+        assert projection.verdicts == 5
+        assert projection.effectiveness == pytest.approx(0.4)
+
+    asyncio.run(scenario())
+
+
+def test_unlinked_non_failing_and_replayed_windows_skip_experience_head_reads() -> None:
+    async def scenario() -> None:
+        async with SQLiteProfile.open(
+            SQLiteConfig(), tables=SCOPE_TABLES + SHARED_TABLES + RECURRENCE_TABLES
+        ) as profile:
+            sources = SourceRepository((CONTENT_SOURCE_ADAPTER,))
+            repository = RecurrenceRepository()
+            async with profile.database.transaction() as connection:
+                await _seed_scope(connection)
+                artifacts = await _seed_artifacts(connection, sources)
+                await _add_source(
+                    sources,
+                    connection,
+                    "outcome-unlinked-pass",
+                    _passed_outcome().model_copy(update={"handoff_receipt_ref": None}).model_dump_json(),
+                )
+                await _add_source(
+                    sources,
+                    connection,
+                    "outcome-unlinked-fail",
+                    _failed_outcome().model_copy(update={"handoff_receipt_ref": None}).model_dump_json(),
+                )
+
+            executed: list[str] = []
+
+            def record_sql(_conn, _cursor, statement: str, _parameters, _context, _executemany) -> None:
+                executed.append(statement)
+
+            event.listen(profile.database.engine.sync_engine, "before_cursor_execute", record_sql)
+            try:
+                ledger = _ledger(profile.database, sources, artifacts, repository)
+                async with profile.database.transaction() as connection:
+                    passing_only = (await _window(sources, connection))[:1]
+                    executed.clear()
+                    assert await ledger.record_window(connection, passing_only) == ()
+                    assert not any("pc_artifact_heads" in sql or "pc_artifacts" in sql for sql in executed)
+
+                async with profile.database.transaction() as connection:
+                    full_window = await _window(sources, connection)
+                    assert await ledger.record_window(connection, full_window) == ()
+                    executed.clear()
+                    assert await ledger.record_window(connection, full_window) == ()
+                    assert not any("pc_artifact_heads" in sql or "pc_artifacts" in sql for sql in executed)
+            finally:
+                event.remove(profile.database.engine.sync_engine, "before_cursor_execute", record_sql)
+
+    asyncio.run(scenario())

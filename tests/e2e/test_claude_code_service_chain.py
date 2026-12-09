@@ -22,7 +22,6 @@ import socket
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import httpx
@@ -31,13 +30,14 @@ import uvicorn
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from pydantic import SecretStr
-from pydantic_ai.models.test import TestModel
 
 from powercontext.builtin.artifacts.handoff import HandoffDraft, HandoffGenerationRequest, HandoffStatement
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
 from powercontext.builtin.runtime import InferenceConfig
 from powercontext.server.factory import create_server_app
 from powercontext.server.settings import AccessControlConfig, BearerAuthConfig, McpConfig, ServerSettings
+from tests.e2e.atomic_memory_models import independent_atomic_memory_model
+from tests.e2e.server_startup import wait_for_server_startup
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CLAUDE_PLUGIN = PROJECT_ROOT / "integrations" / "claude-code" / "plugins" / "powercontext"
@@ -65,20 +65,9 @@ def test_claude_sessions_and_codex_share_one_project_memory(
     monkeypatch: pytest.MonkeyPatch,
     authentication_enabled: bool,
 ) -> None:
-    model_output = """
-    {
-      "candidates": [{
-        "intent": "add",
-        "kind": "decision",
-        "text": "Use PowerContext as the shared project context service.",
-        "evidence_ids": ["source:0"],
-        "reason": "captured by the Claude Code hook"
-      }]
-    }
-    """
     monkeypatch.setattr(
         "pydantic_ai.models.infer_model",
-        lambda _: TestModel(custom_output_text=model_output),
+        lambda _, **_kwargs: independent_atomic_memory_model("Use PowerContext as the shared project context service."),
     )
     app = create_server_app(
         settings=ServerSettings(
@@ -100,7 +89,7 @@ def test_claude_sessions_and_codex_share_one_project_memory(
     thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
     thread.start()
     try:
-        _wait_until_started(server, thread)
+        wait_for_server_startup(server, thread)
         codex_plugin = tmp_path / "codex-plugin"
         shutil.copytree(CODEX_PLUGIN, codex_plugin, ignore=shutil.ignore_patterns("__pycache__", ".venv"))
         mcp_configuration = json.loads((codex_plugin / ".mcp.json").read_text())
@@ -119,7 +108,9 @@ def test_claude_sessions_and_codex_share_one_project_memory(
             authorization=AUTHORIZATION if authentication_enabled else None,
             scope_id=scope_id,
         )
-        assert captured.stdout == ""
+        guidance = json.loads(captured.stdout)["hookSpecificOutput"]["additionalContext"]
+        assert "record_task_outcome" in guidance
+        assert "\n\n" not in guidance
         assert AUTH_TOKEN not in captured.stderr
 
         recalled_by_claude = _run_claude_hook(
@@ -177,7 +168,7 @@ def test_claude_plugin_mcp_supports_explicit_memory_and_handoff_workflows(
     thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
     thread.start()
     try:
-        _wait_until_started(server, thread)
+        wait_for_server_startup(server, thread)
         endpoint, headers, helper_errors = _claude_mcp_connection(
             base_url,
             authorization=AUTHORIZATION if authentication_enabled else None,
@@ -191,7 +182,7 @@ def test_claude_plugin_mcp_supports_explicit_memory_and_handoff_workflows(
 
     assert AUTH_TOKEN not in helper_errors
     assert result == {
-        "memory_state": "inactive",
+        "memory_state": "forgotten",
         "memory_text": "Use the Claude Code plugin MCP transport for explicit operations.",
         "temporary_selection": "prepared",
         "committed_family": "handoff",
@@ -230,23 +221,33 @@ async def _exercise_explicit_mcp_workflows(endpoint: str, headers: dict[str, str
             },
         )
         remembered = remembered_result.structured_content or {}
+        memory = remembered["records"][0]["artifact"]
+        target = {"scope_id": scope_id, "family": memory["family"], "artifact_id": memory["artifact_id"]}
+        head_result = await client.call_tool("get_artifact", target)
+        head = head_result.structured_content or {}
         revised_result = await client.call_tool(
-            "revise_memory_entry",
+            "replace_artifact",
             {
-                "scope_id": scope_id,
-                "citation": remembered["entry"]["citation"],
-                "kind": "decision",
-                "text": "Use the Claude Code plugin MCP transport for explicit operations.",
-                "reason": "Clarify the integration boundary.",
+                **target,
+                "If-Match": head["etag"],
+                "content": {
+                    "kind": "decision",
+                    "text": "Use the Claude Code plugin MCP transport for explicit operations.",
+                },
             },
         )
         revised = revised_result.structured_content or {}
+        state_result = await client.call_tool(
+            "get_atomic_memory_state", {"scope_id": scope_id, "artifact_id": memory["artifact_id"]}
+        )
+        state = state_result.structured_content or {}
+        assert state["artifact"]["revision"] == revised["artifact"]["revision"]
         retired_result = await client.call_tool(
-            "retire_memory_entry",
+            "change_atomic_memory_lifecycle",
             {
                 "scope_id": scope_id,
-                "citation": revised["entry"]["citation"],
-                "reason": "Exercise the complete explicit maintenance lifecycle.",
+                "target": {"artifact": state["artifact"], "state_version": state["state_version"]},
+                "state": "forgotten",
             },
         )
         retired = retired_result.structured_content or {}
@@ -291,8 +292,8 @@ async def _exercise_explicit_mcp_workflows(endpoint: str, headers: dict[str, str
         latest = latest_result.structured_content or {}
 
     return {
-        "memory_state": retired["entry"]["state"],
-        "memory_text": retired["entry"]["text"],
+        "memory_state": retired["records"][0]["state"],
+        "memory_text": retired["records"][0]["text"],
         "temporary_selection": temporary["selection"],
         "committed_family": committed["reference"]["family"],
         "latest_matches_commit": latest["selected_revision"] == committed["reference"],
@@ -386,10 +387,3 @@ def _create_scope(base_url: str, *, authorization: str | None) -> str:
     )
     response.raise_for_status()
     return response.json()["scope_id"]
-
-
-def _wait_until_started(server: uvicorn.Server, thread: threading.Thread) -> None:
-    deadline = time.monotonic() + 10
-    while thread.is_alive() and not server.started and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert server.started

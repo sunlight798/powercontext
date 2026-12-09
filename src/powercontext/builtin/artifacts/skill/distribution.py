@@ -447,6 +447,12 @@ class RemoteSkillDistributionService:
                 )
                 return await self._publications.create(connection, publication)
             self._require_publication_generation(current, expected_generation)
+            if (
+                current.desired_state is SkillPublicationDesiredState.PUBLISHED
+                and current.desired_revision == skill.revision
+                and current.desired_tree_digest == package.reference.tree_digest
+            ):
+                return current
             desired = current.model_copy(
                 update={
                     "desired_state": SkillPublicationDesiredState.PUBLISHED,
@@ -457,8 +463,6 @@ class RemoteSkillDistributionService:
                     "last_error_code": None,
                 }
             )
-            if _same_publication_payload(desired, current):
-                return current
             return await self._publications.replace(connection, desired, current.generation)
 
     async def unpublish(
@@ -613,6 +617,11 @@ class RemoteSkillDistributionService:
                 preserve_success=receipt.outcome is RemoteSkillReceiptOutcome.FAILED,
             )
             return RemoteSkillReceiptResult(accepted=True, stale=False, publication=stored)
+
+    async def authenticate_target(self, credential: str, /) -> None:
+        """Check the Receiver credential without recording an observation."""
+        async with self._database.transaction() as connection:
+            await self._authenticate(connection, credential)
 
     async def _authenticate(self, connection, credential: str) -> RemoteAgentSkillTarget:
         verifier = _digest(credential)

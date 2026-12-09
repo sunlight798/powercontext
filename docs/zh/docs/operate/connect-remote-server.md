@@ -27,7 +27,7 @@ powercontext setup claude-code --server-url http://192.0.2.10:8000 --allow-insec
 ```
 
 `claude-code` 可替换为 `codex`、`dsh`、`openclaw`、`opencode`、`pi`、`hermes` 或 `workbuddy`。
-`setup select --host ...` 也支持这两个选项，覆盖其目录中的 Agent；WorkBuddy 使用独立 setup 命令。
+`setup codex dsh` 和 `config agent codex dsh` 也支持这两个选项，分别用于多 Agent 安装和已安装连接配置。
 拒绝或未提供同意时，在安装操作前退出。风险警告写入 stderr，不污染 stdout 的 JSON。
 安装成功后保存地址及同意状态，新会话无需重复手贴这两项配置；鉴权凭据仍需单独配置。
 
@@ -65,11 +65,32 @@ Codex、Claude Code、WorkBuddy 的 setup 会同时配置原生 MCP 地址与 Ho
 Codex Hook 特意读取已安装插件中的 `.mcp.json`，插件升级覆盖该文件后需重新运行 setup。
 只修改 Hook 的 URL 环境变量，不能视为宿主原生 MCP 的地址也已修改。
 
-DSH 自定义 `cordis.patch.yml` 可能覆盖 setup 保存的地址与同意状态。标准空白 profile patch 可直接安装；
-检测到自定义覆盖层时，setup 会在安装前退出，请先手动对齐地址及同意设置，或移除覆盖后重试。
-对无法解析的原生配置组合（包括未支持的 JSON5/include），doctor 会报告未知/失败，不会假定连接是安全的环回地址。
+DSH setup 保留已有的界面、模型及其他无关 `cordis.patch.yml` 自定义配置。它使用已安装 DSH 的原生解析和合成接口，
+检查 PowerContext 的 `baseUrl` 与 `allowInsecureHttp`，并在安装前用实际待安装 bundle 检查原生安装器最终会启用的
+完整 bundle 组合，包括旧版 DSH 会重新启用的已安装但未启用的依赖。检查保留原有 bundle 顺序，遵循所选 CLI 的启用规则。
+配置一致时允许安装；会覆盖所选地址或 HTTP 同意状态的设置，需要先对齐或移除。
+预检保留 profile 清单和用户 patch，不启动插件，也不执行 `!!js`。PowerContext 连接字段为动态值，或插件条目被禁用或不唯一时，
+setup 会报错。其他插件的动态配置可以保留。
 
-MiniMax 和通用 Agent Plugin 由宿主负责 MCP 传输，没有单独的 PowerContext HTTP Client 或 setup 子命令；
+setup 和 doctor 遵循已安装 DSH 的 bundle 筛选规则。DSH 从 `0.1.7-alpha.1` 起跳过缺失或无法读取的 bundle，
+从 `0.2.1-alpha.1` 起排除已退役的 bundle，从 `0.2.2-alpha.2` 起按平台筛选 bundle。
+早于 `0.1.7-alpha.1` 的宿主（包括 `0.1.2-rc.1`）遇到清单中缺失或无法读取的 bundle 时，检查会失败。
+setup 和 doctor 在 stderr 报告被跳过的 profile bundle 名称，`--json` 输出仍写入 stdout。
+PowerContext bundle 不可用时检查仍会失败。检查 bundle 版本兼容性的宿主会保留用户明确授权豁免的配置层，
+并继续检查这些层的连接覆盖。
+
+安装后，setup 会再次读取实际已启用的配置，验证通过才保存连接设置或凭据。若结果无法验证或与所选连接配置冲突，
+setup 会失败并保留原有连接设置；请在重启前检查已改动的 DSH profile。这项读回检查不会回滚原生包安装。
+独立 doctor 只检查当前已启用的 bundle。
+
+配置检查需要 Node.js，以及提供原生配置合成接口的 npm/pnpm DSH 安装。
+这些接口从所选 DSH 安装的 `@deepseek-ai/dsh-app-boot` 加载，该包由 DSH 自己声明依赖；PowerContext 不会向插件中
+安装另一份解析器来替代宿主。包或必需接口缺失时，会在安装前提示升级或重新安装 DSH。
+Profile 和凭据使用同一个 `DSH_HOME`；未设置、空值或纯空格均使用 `~/.dsh`。
+独立 CLI 只能观察所选配置文件和自身环境，无法观察运行中 DSH 会话额外的 `--patch` 参数或环境；请在该会话内运行 `/pc doctor`。
+对无法解析的原生配置组合（包括其他宿主未支持的 JSON5/include），doctor 会报告未知/失败，不会假定连接安全。
+
+MiniMax 和通用 Agent Plugin 由宿主负责 MCP 传输，没有单独的 PowerContext HTTP Client。MiniMax 支持 `powercontext setup minimax` 和 `doctor minimax`，安装器合并私有 MCP 配置；通用 Agent Plugin 没有 setup 子命令。
 本选项不能绕过宿主自己的限制。LangChain、LangGraph、Pydantic AI 及 Bub 评测适配器支持客户端显式同意，
 但不会因此增加 Agent 安装器。
 

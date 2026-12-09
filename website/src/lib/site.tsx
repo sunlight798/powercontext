@@ -17,6 +17,7 @@
 import type { BaseLayoutProps } from 'fumadocs-ui/layouts/shared';
 import { BrandLogo } from '@/components/brand-logo';
 import { GitHubStars } from '@/components/github-stars';
+import { ThemeSwitch } from '@/components/theme-switch';
 import { defaultLanguage, type Language } from './i18n';
 import { repositoryUrl } from './urls';
 import { githubRepository } from './github-stars';
@@ -25,13 +26,15 @@ import githubStars from '../../.generated/github-stars.json';
 const labels = {
   en: {
     docs: 'Docs',
+    blog: 'Blog',
+    contributors: 'Contributors',
     benchmarks: 'Benchmarks',
-    changelog: 'Changelog',
   },
   zh: {
     docs: '文档',
+    blog: '博客',
+    contributors: '贡献者',
     benchmarks: '基准测试',
-    changelog: '更新日志',
   },
 } as const;
 
@@ -39,14 +42,18 @@ export function baseOptions(lang: Language): BaseLayoutProps {
   const label = labels[lang];
 
   return {
+    slots: {
+      themeSwitch: ThemeSwitch,
+    },
     nav: {
       title: <BrandLogo className="w-36" priority />,
       url: lang === defaultLanguage ? '/' : `/${lang}`,
     },
     links: [
-      { text: label.docs, url: `/${lang}/docs` },
-      { text: label.benchmarks, url: `/${lang}/benchmarks` },
-      { text: label.changelog, url: `/${lang}/changelog` },
+      { text: label.docs, url: `/${lang}/docs`, active: 'nested-url' },
+      { text: label.benchmarks, url: `/${lang}/benchmarks`, active: 'nested-url' },
+      { text: label.blog, url: `/${lang}/blog`, active: 'nested-url' },
+      { text: label.contributors, url: `/${lang}/contributor`, active: 'nested-url' },
       {
         type: 'custom',
         secondary: true,

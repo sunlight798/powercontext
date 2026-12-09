@@ -15,10 +15,12 @@
  */
 import { createElement, insert, setProp } from "@opentui/solid";
 import { createSignal, onCleanup } from "solid-js";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
 //#region src/errors.ts
 const REQUEST_ID_HEADER = "X-PowerContext-Request-ID";
@@ -69,6 +71,94 @@ var ServerResponseError = class extends ClientError {
 //#endregion
 //#region src/operations.generated.ts
 const OPERATIONS = {
+	get_recall_manifest: {
+		method: "POST",
+		path: "/v1/recall/manifest",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	list_atomic_memories: {
+		method: "POST",
+		path: "/v1/atomic-memory/list",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	search_atomic_memory: {
+		method: "POST",
+		path: "/v1/atomic-memory/search",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	merge_atomic_memories: {
+		method: "POST",
+		path: "/v1/atomic-memory/merges",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	change_atomic_memory_lifecycle: {
+		method: "POST",
+		path: "/v1/atomic-memory/lifecycle",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	preview_atomic_memory_restoration: {
+		method: "POST",
+		path: "/v1/atomic-memory/restoration-previews",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	restore_atomic_memory: {
+		method: "POST",
+		path: "/v1/atomic-memory/restorations",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	get_atomic_memory_state: {
+		method: "GET",
+		path: "/v1/scopes/{scope_id}/artifacts/atomic-memory/{artifact_id}/state",
+		location: null,
+		scopeMode: "current",
+		pathParameters: ["scope_id", "artifact_id"],
+		queryParams: [],
+		headerParams: ["If-None-Match"],
+		successStatuses: [200, 304],
+		emptyStatuses: [304]
+	},
 	create_subject_source: {
 		method: "POST",
 		path: "/v1/scopes/{scope_id}/subject-sources",
@@ -135,9 +225,31 @@ const OPERATIONS = {
 		successStatuses: [200],
 		emptyStatuses: []
 	},
+	get_server_info: {
+		method: "GET",
+		path: "/v1/server-info",
+		location: null,
+		scopeMode: "none",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
 	get_capabilities: {
 		method: "GET",
 		path: "/v1/capabilities",
+		location: null,
+		scopeMode: "none",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	get_source_limits: {
+		method: "GET",
+		path: "/v1/source-limits",
 		location: null,
 		scopeMode: "none",
 		pathParameters: [],
@@ -287,6 +399,28 @@ const OPERATIONS = {
 		successStatuses: [202],
 		emptyStatuses: []
 	},
+	capture_content_sources: {
+		method: "POST",
+		path: "/v1/sources/content/batch",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [202],
+		emptyStatuses: []
+	},
+	capture_working_note: {
+		method: "POST",
+		path: "/v1/sources/working-notes",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [202],
+		emptyStatuses: []
+	},
 	register_source_definition: {
 		method: "POST",
 		path: "/v1/source-definitions/register",
@@ -331,9 +465,53 @@ const OPERATIONS = {
 		successStatuses: [200],
 		emptyStatuses: []
 	},
+	query_code: {
+		method: "POST",
+		path: "/v1/scopes/{scope_id}/code/query",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: ["scope_id"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
 	prepare_context: {
 		method: "POST",
 		path: "/v1/context/prepare",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	check_context: {
+		method: "POST",
+		path: "/v1/context/check",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: ["X-PowerContext-Resolve-Target"],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	prepare_bootstrap_context: {
+		method: "POST",
+		path: "/v1/context/bootstrap",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	record_bootstrap_delivery: {
+		method: "POST",
+		path: "/v1/context/bootstrap/receipts",
 		location: "body",
 		scopeMode: "current",
 		pathParameters: [],
@@ -441,9 +619,274 @@ const OPERATIONS = {
 		successStatuses: [200],
 		emptyStatuses: []
 	},
+	prepare_handoff_hint: {
+		method: "POST",
+		path: "/v1/handoff/hint",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
 	flush_topic_memory: {
 		method: "POST",
 		path: "/v1/topic-memory/flush",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	list_plugins: {
+		method: "GET",
+		path: "/v1/plugins",
+		location: null,
+		scopeMode: "none",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	get_plugin: {
+		method: "GET",
+		path: "/v1/plugins/{name}",
+		location: null,
+		scopeMode: "none",
+		pathParameters: ["name"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	get_plugin_openapi: {
+		method: "GET",
+		path: "/v1/plugins/{name}/openapi.json",
+		location: null,
+		scopeMode: "none",
+		pathParameters: ["name"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	pc_source_runners: {
+		method: "GET",
+		path: "/v1/source-runners",
+		location: null,
+		scopeMode: "none",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	register_source_runner: {
+		method: "POST",
+		path: "/v1/source-runners",
+		location: "body",
+		scopeMode: "none",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [201, 200],
+		emptyStatuses: []
+	},
+	sync_source_runner: {
+		method: "POST",
+		path: "/v1/source-runners/{runner}/sync",
+		location: "body",
+		scopeMode: "none",
+		pathParameters: ["runner"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	update_source_runner: {
+		method: "PATCH",
+		path: "/v1/source-runners/{runner}",
+		location: "body",
+		scopeMode: "none",
+		pathParameters: ["runner"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	delete_source_runner: {
+		method: "DELETE",
+		path: "/v1/source-runners/{runner}",
+		location: null,
+		scopeMode: "none",
+		pathParameters: ["runner"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [204],
+		emptyStatuses: [204]
+	},
+	pc_source_status: {
+		method: "GET",
+		path: "/v1/scopes/{scope_id}/source-targets",
+		location: null,
+		scopeMode: "none",
+		pathParameters: ["scope_id"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	pc_source_add: {
+		method: "POST",
+		path: "/v1/scopes/{scope_id}/source-targets",
+		location: "body",
+		scopeMode: "none",
+		pathParameters: ["scope_id"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [201, 200],
+		emptyStatuses: []
+	},
+	pc_source_target_set_enabled: {
+		method: "PATCH",
+		path: "/v1/scopes/{scope_id}/source-targets/{target_id}",
+		location: "body",
+		scopeMode: "none",
+		pathParameters: ["scope_id", "target_id"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	pc_source_target_delete: {
+		method: "DELETE",
+		path: "/v1/scopes/{scope_id}/source-targets/{target_id}",
+		location: null,
+		scopeMode: "none",
+		pathParameters: ["scope_id", "target_id"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [204],
+		emptyStatuses: [204]
+	},
+	pc_source_target_transfer: {
+		method: "POST",
+		path: "/v1/scopes/{scope_id}/source-targets/{target_id}/transfer",
+		location: "body",
+		scopeMode: "none",
+		pathParameters: ["scope_id", "target_id"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	list_plugin_scopes: {
+		method: "GET",
+		path: "/v1/plugins/{name}/scopes",
+		location: "query",
+		scopeMode: "none",
+		pathParameters: ["name"],
+		queryParams: ["cursor", "limit"],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	merge_artifacts: {
+		method: "POST",
+		path: "/v1/scopes/{scope_id}/artifacts/{family}/merges",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: ["scope_id", "family"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	get_artifact_governance: {
+		method: "GET",
+		path: "/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/governance",
+		location: null,
+		scopeMode: "current",
+		pathParameters: [
+			"scope_id",
+			"family",
+			"artifact_id"
+		],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	forget_artifact: {
+		method: "POST",
+		path: "/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/forget",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [
+			"scope_id",
+			"family",
+			"artifact_id"
+		],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	restore_artifact: {
+		method: "POST",
+		path: "/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/restorations",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [
+			"scope_id",
+			"family",
+			"artifact_id"
+		],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	search_artifacts: {
+		method: "POST",
+		path: "/v1/scopes/{scope_id}/artifacts/{family}/search",
+		location: "body",
+		scopeMode: "none",
+		pathParameters: ["scope_id", "family"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	get_topic_memory_processing_status: {
+		method: "POST",
+		path: "/v1/topic-memory/processing/status",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	get_topic_memory_processing_block: {
+		method: "POST",
+		path: "/v1/topic-memory/processing/blocks/get",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	retry_topic_memory_processing: {
+		method: "POST",
+		path: "/v1/topic-memory/processing/retry",
 		location: "body",
 		scopeMode: "current",
 		pathParameters: [],
@@ -507,6 +950,17 @@ const OPERATIONS = {
 		successStatuses: [200],
 		emptyStatuses: []
 	},
+	get_memory_capacity: {
+		method: "POST",
+		path: "/v1/memory/capacity",
+		location: "body",
+		scopeMode: "none",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
 	list_memory_entries: {
 		method: "POST",
 		path: "/v1/memory/entries/list",
@@ -533,7 +987,7 @@ const OPERATIONS = {
 		method: "POST",
 		path: "/v1/memory/entries/revise",
 		location: "body",
-		scopeMode: "current",
+		scopeMode: "none",
 		pathParameters: [],
 		queryParams: [],
 		headerParams: [],
@@ -544,7 +998,7 @@ const OPERATIONS = {
 		method: "POST",
 		path: "/v1/memory/entries/retire",
 		location: "body",
-		scopeMode: "current",
+		scopeMode: "none",
 		pathParameters: [],
 		queryParams: [],
 		headerParams: [],
@@ -555,9 +1009,20 @@ const OPERATIONS = {
 		method: "POST",
 		path: "/v1/memory/changes",
 		location: "body",
-		scopeMode: "current",
+		scopeMode: "none",
 		pathParameters: [],
 		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	get_artifact_processing_status: {
+		method: "GET",
+		path: "/v1/scopes/{scope_id}/processing-status",
+		location: "query",
+		scopeMode: "current",
+		pathParameters: ["scope_id"],
+		queryParams: ["family"],
 		headerParams: [],
 		successStatuses: [200],
 		emptyStatuses: []
@@ -886,9 +1351,9 @@ const OPERATIONS = {
 		successStatuses: [200],
 		emptyStatuses: []
 	},
-	list_artifact_candidates: {
+	list_candidates: {
 		method: "POST",
-		path: "/v1/artifact-candidates/list",
+		path: "/v1/candidates/list",
 		location: "body",
 		scopeMode: "current",
 		pathParameters: [],
@@ -897,9 +1362,9 @@ const OPERATIONS = {
 		successStatuses: [200],
 		emptyStatuses: []
 	},
-	get_artifact_candidate: {
+	get_candidate: {
 		method: "POST",
-		path: "/v1/artifact-candidates/get",
+		path: "/v1/candidates/get",
 		location: "body",
 		scopeMode: "current",
 		pathParameters: [],
@@ -908,9 +1373,9 @@ const OPERATIONS = {
 		successStatuses: [200],
 		emptyStatuses: []
 	},
-	approve_artifact_candidate: {
+	approve_candidate: {
 		method: "POST",
-		path: "/v1/artifact-candidates/approve",
+		path: "/v1/candidates/approve",
 		location: "body",
 		scopeMode: "current",
 		pathParameters: [],
@@ -919,9 +1384,9 @@ const OPERATIONS = {
 		successStatuses: [200],
 		emptyStatuses: []
 	},
-	reject_artifact_candidate: {
+	reject_candidate: {
 		method: "POST",
-		path: "/v1/artifact-candidates/reject",
+		path: "/v1/candidates/reject",
 		location: "body",
 		scopeMode: "current",
 		pathParameters: [],
@@ -930,9 +1395,20 @@ const OPERATIONS = {
 		successStatuses: [200],
 		emptyStatuses: []
 	},
-	revise_artifact_candidate: {
+	revise_candidate: {
 		method: "POST",
-		path: "/v1/artifact-candidates/revise",
+		path: "/v1/candidates/revise",
+		location: "body",
+		scopeMode: "current",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	get_candidate_history: {
+		method: "POST",
+		path: "/v1/candidates/history",
 		location: "body",
 		scopeMode: "current",
 		pathParameters: [],
@@ -1027,11 +1503,41 @@ const OPERATIONS = {
 		successStatuses: [200],
 		emptyStatuses: []
 	},
+	resolve_artifact_handle: {
+		method: "GET",
+		path: "/v1/scopes/{scope_id}/artifact-handles/{family}/{key}",
+		location: null,
+		scopeMode: "none",
+		pathParameters: [
+			"scope_id",
+			"family",
+			"key"
+		],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	bind_artifact_handle: {
+		method: "PUT",
+		path: "/v1/scopes/{scope_id}/artifact-handles/{family}/{key}",
+		location: "body",
+		scopeMode: "none",
+		pathParameters: [
+			"scope_id",
+			"family",
+			"key"
+		],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
 	get_artifact: {
 		method: "GET",
 		path: "/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}",
 		location: null,
-		scopeMode: "none",
+		scopeMode: "current",
 		pathParameters: [
 			"scope_id",
 			"family",
@@ -1046,7 +1552,7 @@ const OPERATIONS = {
 		method: "PUT",
 		path: "/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}",
 		location: "body",
-		scopeMode: "none",
+		scopeMode: "current",
 		pathParameters: [
 			"scope_id",
 			"family",
@@ -1132,7 +1638,7 @@ const OPERATIONS = {
 		method: "GET",
 		path: "/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/revisions/{revision}",
 		location: null,
-		scopeMode: "none",
+		scopeMode: "current",
 		pathParameters: [
 			"scope_id",
 			"family",
@@ -1140,6 +1646,21 @@ const OPERATIONS = {
 			"revision"
 		],
 		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	get_artifact_rendering: {
+		method: "GET",
+		path: "/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/rendering",
+		location: "query",
+		scopeMode: "none",
+		pathParameters: [
+			"scope_id",
+			"family",
+			"artifact_id"
+		],
+		queryParams: ["revision"],
 		headerParams: [],
 		successStatuses: [200],
 		emptyStatuses: []
@@ -1176,6 +1697,17 @@ const OPERATIONS = {
 		location: "body",
 		scopeMode: "none",
 		pathParameters: ["scope_id", "prompt_key"],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	get_connection_identity: {
+		method: "GET",
+		path: "/v1/connection/identity",
+		location: null,
+		scopeMode: "none",
+		pathParameters: [],
 		queryParams: [],
 		headerParams: [],
 		successStatuses: [200],
@@ -1279,6 +1811,28 @@ const OPERATIONS = {
 		headerParams: [],
 		successStatuses: [200],
 		emptyStatuses: []
+	},
+	plan_access_ownership: {
+		method: "POST",
+		path: "/v1/access/ownership/plan",
+		location: "body",
+		scopeMode: "none",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
+	},
+	apply_access_ownership: {
+		method: "POST",
+		path: "/v1/access/ownership/apply",
+		location: "body",
+		scopeMode: "none",
+		pathParameters: [],
+		queryParams: [],
+		headerParams: [],
+		successStatuses: [200],
+		emptyStatuses: []
 	}
 };
 const OPERATION_IDS = Object.keys(OPERATIONS);
@@ -1374,6 +1928,36 @@ function resolveTransport(host, env, nativeUrl, nativeConsent, defaultUrl) {
 		allowInsecureHttp,
 		source: environmentUrl ? "environment" : pluginUrl ? "plugin" : saved.server_url ? "saved" : "default"
 	};
+}
+const CREDENTIAL_DIRECTORIES = {
+	dsh: ["DSH_HOME", ".dsh"],
+	opencode: ["OPENCODE_CONFIG_DIR", ".config/opencode"],
+	pi: ["PI_CODING_AGENT_DIR", ".pi/agent"]
+};
+/**
+* Return the Authorization header that `powercontext setup` saved for this host and Server, or undefined.
+*
+* As in powercontext.cli.authorization.read_stored_authorization, the record counts only when it is a regular file
+* that no other user can access, has version 1, holds a complete Bearer header, and names the same Server as
+* `baseUrl`, so the credential never reaches another endpoint. Any other record is ignored, not reported.
+*/
+function storedAuthorization(host, env, baseUrl) {
+	const [variable, fallback] = CREDENTIAL_DIRECTORIES[host];
+	const home = optionalText(env.HOME) ?? homedir();
+	const configured = env[variable];
+	const path = join(!configured?.trim() ? join(home, fallback) : configured === "~" ? home : configured.startsWith("~/") ? join(home, configured.slice(2)) : configured, "powercontext", "credentials.json");
+	try {
+		const file = lstatSync(path);
+		if (!file.isFile() || process.platform !== "win32" && (file.mode & 63) !== 0) return void 0;
+		const record$1 = JSON.parse(readFileSync(path, "utf8"));
+		if (!record$1 || typeof record$1 !== "object" || Array.isArray(record$1)) return void 0;
+		const { version, server_url: serverUrl, authorization } = record$1;
+		if (version !== 1 || typeof serverUrl !== "string" || typeof authorization !== "string") return void 0;
+		if (normalizeServerUrl(serverUrl, true) !== normalizeServerUrl(baseUrl, true)) return void 0;
+		return /^Bearer [\x21-\x7e]+$/.test(authorization) ? authorization : void 0;
+	} catch {
+		return;
+	}
 }
 
 //#endregion
@@ -1551,6 +2135,7 @@ var PowerContextClient = class {
 	}
 	init(spec, request, signal) {
 		const headers = {
+			"X-PowerContext-Dream-Contract": "2",
 			Accept: "application/json",
 			"User-Agent": PLUGIN_USER_AGENT,
 			...request.headers
@@ -1573,18 +2158,120 @@ var PowerContextClient = class {
 };
 
 //#endregion
-//#region src/secrets.ts
+//#region src/memory-compatibility.ts
+const MEMORY_PROTOCOL_RECOVERY = "Update the PowerContext CLI/SDK and plugin to a release compatible with the Server; run powercontext setup opencode for the affected profile, then fully restart the host and rerun Doctor. Search again for an Atomic Memory artifact reference before retrying. Do not drop collection CAS preconditions or automatically replay writes.";
+function record(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function memoryProtocolCheck(contracts, projection = "server-info") {
+	const memory = record(contracts) ? contracts["memory.explicit"] : void 0;
+	const version = record(memory) ? projection === "openapi" ? memory : memory.version : void 0;
+	return record(version) && version.major === 1 && Number.isInteger(version.minor) && Number(version.minor) >= 0 ? {
+		ok: true,
+		code: "memory_protocol_compatible",
+		message: "The Server declares Atomic Memory protocol v1. Write behavior was not tested."
+	} : {
+		ok: false,
+		code: "memory_protocol_mismatch",
+		message: "The Server does not declare the Atomic Memory protocol required by this plugin. Health checks alone do not establish compatibility.",
+		recovery: MEMORY_PROTOCOL_RECOVERY
+	};
+}
+
+//#endregion
+//#region src/memory-operations.ts
+var MemoryOperationError = class extends Error {
+	code;
+	constructor(code, message) {
+		super(message);
+		this.name = "MemoryOperationError";
+		this.code = code;
+	}
+};
+function atomicReference(value) {
+	if (!value || typeof value !== "object" || Array.isArray(value)) throw new MemoryOperationError("invalid_request", "Supply the exact Atomic Memory artifact reference.");
+	const ref = value;
+	if (ref.family !== "atomic-memory" || typeof ref.artifact_id !== "string" || !/^[\x21-\x7E]{1,128}$/.test(ref.artifact_id) || typeof ref.revision !== "number" || !Number.isSafeInteger(ref.revision) || ref.revision < 1) throw new MemoryOperationError("invalid_request", "Supply the exact Atomic Memory artifact reference.");
+	return {
+		family: "atomic-memory",
+		artifact_id: ref.artifact_id,
+		revision: ref.revision
+	};
+}
+/** Translate the maintained Memory tool names at their identity and write boundary. */
+async function requestMemoryOperation(client, operationId, payload, scopeId, signal) {
+	const body = payload ?? {};
+	if (operationId === "list_memory_entries") return client.request("list_atomic_memories", {
+		scope_id: scopeId,
+		states: body.states ?? (body.include_inactive ? [
+			"active",
+			"forgotten",
+			"merged",
+			"retired"
+		] : ["active"]),
+		limit: body.limit ?? 50,
+		cursor: body.cursor
+	}, signal);
+	if (![
+		"get_memory_entry",
+		"revise_memory_entry",
+		"retire_memory_entry"
+	].includes(operationId)) return void 0;
+	const ref = atomicReference(body.artifact);
+	const identity = {
+		scope_id: scopeId,
+		family: ref.family,
+		artifact_id: ref.artifact_id
+	};
+	if (operationId === "get_memory_entry") {
+		const head = await client.request("get_artifact", identity, signal);
+		const current = head.value;
+		if (head.kind === "json" && current?.revision === ref.revision) return head;
+		return client.request("get_artifact_revision", {
+			...identity,
+			revision: ref.revision
+		}, signal);
+	}
+	if (operationId === "revise_memory_entry") {
+		if (typeof body.if_match !== "string" || body.if_match !== `"revision:${ref.revision}"`) throw new MemoryOperationError("invalid_request", "Use the content ETag returned by pc_memory_get for this exact current revision.");
+		return client.request("replace_artifact", {
+			...identity,
+			if_match: body.if_match,
+			content: {
+				kind: body.kind,
+				text: body.text
+			}
+		}, signal);
+	}
+	if (typeof body.state_version !== "number" || !Number.isSafeInteger(body.state_version) || body.state_version < 0) throw new MemoryOperationError("invalid_request", "Supply the current state_version from search, list or pc_memory_state.");
+	return client.request("change_atomic_memory_lifecycle", {
+		scope_id: scopeId,
+		target: {
+			artifact: ref,
+			state_version: body.state_version
+		},
+		state: "forgotten"
+	}, signal);
+}
+
+//#endregion
+//#region src/prompt-privacy.ts
 const SECRET_PATTERNS = [
 	/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/giu,
-	/(?<![\w-])["']?\b(?:api[_ -]?key|access[_ -]?key|client[_ -]?secret|secret(?:[_ -]?key)?|password|passwd|passphrase|token|authorization|cookie)\b["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s,;}\]]+)/giu,
-	/(?<![\w-])bearer\s+[A-Za-z0-9._~+/=-]{8,}(?![\w-])/giu,
-	/(?<![\w-])(?:sk-[A-Za-z0-9][A-Za-z0-9_-]{7,}|github_pat_[A-Za-z0-9_]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})(?![\w-])/giu
+	/(?<![\w-])["']?(?:HTTP(?:_[A-Za-z0-9]+)*_|(?:[A-Za-z0-9]+-)*)(?:authorization|cookie)\b["'`*]*[ \t]*[:=]\**(?![ \t]*(?:true|false|yes|no|on|off|null|none|(?:\$\{\{[^{}\r\n]*\}\}|\$\{[A-Za-z_][A-Za-z0-9_]*\})|"(?:\$\{\{[^{}\r\n]*\}\}|\$\{[A-Za-z_][A-Za-z0-9_]*\})"|'(?:\$\{\{[^{}\r\n]*\}\}|\$\{[A-Za-z_][A-Za-z0-9_]*\})')[`")'\]}]*[,.;]?[ \t\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*(?:$|\r?\n(?![ \t])))[ \t]*[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/giu,
+	/(?<![\w-])["']?(?!(?:bos|eos|pad|unk|sep|cls|mask)_token\b)[\w-]*?(?:api[_ -]?key|access[_ -]?(?:key(?:[_-]id)?|token)|client[_ -]?secret|secret(?:[_ -]?key)?|private[_ -]?key|password|passwd|passphrase|token|authorization|cookie)\b["'`*]*[\s \t\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*[:=]\**(?![ \t\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*(?:\r?\n[ \t\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+)?(?:true|false|yes|no|on|off|null|none|(?:\$\{\{[^{}\r\n]*\}\}|\$\{[A-Za-z_][A-Za-z0-9_]*\})|"(?:\$\{\{[^{}\r\n]*\}\}|\$\{[A-Za-z_][A-Za-z0-9_]*\})"|'(?:\$\{\{[^{}\r\n]*\}\}|\$\{[A-Za-z_][A-Za-z0-9_]*\})')(?:[\s,;)\]}`'" \t\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]|\.(?![^\s \t\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff])|$))[ \t\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*(?:\r?\n[ \t\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+)?(?:(?:bearer|basic)[ \t\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s,;}\] \t\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+)/giu,
+	/(?<![\w-])bearer[\s \t\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+[A-Za-z0-9._~+/=-]{8,}(?![\w-])/giu,
+	/(?<![\w-])(?:sk-[A-Za-z0-9][A-Za-z0-9_-]{7,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})(?![\w-])/giu
 ];
-function scrubSecrets(text) {
-	return SECRET_PATTERNS.reduce((value, pattern) => value.replace(pattern, "[REDACTED]"), text);
+/** Return text with recognized credential-shaped values replaced. */
+function scrubSecrets(text, authorization) {
+	const credential = authorization?.replace(/^Bearer\s+/iu, "");
+	if (credential) text = text.replaceAll(credential, "[REDACTED]");
+	return SECRET_PATTERNS.reduce((scrubbed, pattern) => scrubbed.replace(pattern, "[REDACTED]"), text);
 }
-function containsSecret(text) {
-	return scrubSecrets(text) !== text;
+/** Detect secrets without rejecting ordinary words that merely contain a marker. */
+function containsSecret(text, authorization) {
+	return scrubSecrets(text, authorization) !== text;
 }
 
 //#endregion
@@ -1592,8 +2279,12 @@ function containsSecret(text) {
 const WRITE_OPERATIONS = new Set([
 	"remember_memory",
 	"capture_content_source",
+	"capture_working_note",
+	"record_task_outcome",
 	"revise_memory_entry",
 	"retire_memory_entry",
+	"replace_artifact",
+	"change_atomic_memory_lifecycle",
 	"activate_handoff",
 	"commit_handoff",
 	"generate_experience",
@@ -1608,7 +2299,20 @@ function hasSecret(value) {
 	return Boolean(value && typeof value === "object" && Object.values(value).some(hasSecret));
 }
 function errorResult(error) {
+	if (error instanceof MemoryOperationError) return {
+		ok: false,
+		code: error.code,
+		message: error.message
+	};
 	if (error instanceof ServerResponseError) {
+		if (error.statusCode === 422 && error.code === "legacy_memory_operation_unsupported") return {
+			ok: false,
+			code: error.code,
+			message: "This request uses the unsupported legacy Memory collection protocol.",
+			recovery: MEMORY_PROTOCOL_RECOVERY,
+			status: 422,
+			request_id: error.requestId
+		};
 		if (error.statusCode === 401) return {
 			ok: false,
 			code: "authentication_failed",
@@ -1646,29 +2350,33 @@ function errorResult(error) {
 		message: "PowerContext is unavailable; continue the task."
 	};
 }
-async function invokeOperation(client, operationId, payload, scopeId, signal) {
+function scopedPayload(operationId, payload, scopeId) {
 	const mode = OPERATIONS[operationId].scopeMode;
-	const body = mode === "selection" ? {
+	return mode === "selection" ? {
 		...payload,
 		selection: {
 			mode: "exact",
 			scope_ids: [scopeId]
 		}
-	} : mode === "current" ? {
+	} : mode === "current" || operationId === "get_atomic_memory_state" ? {
 		...payload,
 		scope_id: scopeId
 	} : payload;
+}
+async function invokeOperation(client, operationId, payload, scopeId, signal) {
+	const body = scopedPayload(operationId, payload, scopeId);
 	if (operationMutates(operationId) && hasSecret(body)) return {
 		ok: false,
 		code: "secret_rejected",
 		message: "Refused to send secret-like content to PowerContext."
 	};
 	try {
-		const result = await client.request(operationId, body, signal);
+		const result = await requestMemoryOperation(client, operationId, body, scopeId, signal) ?? await client.request(operationId, body, signal);
 		return {
 			ok: true,
 			status: result.status,
 			request_id: result.requestId,
+			...result.etag === void 0 ? {} : { etag: result.etag },
 			data: result.value
 		};
 	} catch (error) {
@@ -1693,7 +2401,7 @@ async function call(runtime, scopeId, operationId, payload, signal) {
 }
 async function handleReview(tokens, runtime, scopeId, signal) {
 	const action = tokens[1];
-	if (!action) return call(runtime, scopeId, "list_artifact_candidates", { status: "pending" }, signal);
+	if (!action) return call(runtime, scopeId, "list_candidates", { status: "pending" }, signal);
 	if (action === "approve") {
 		const candidateId = tokens[2];
 		const version = Number(tokens[3]);
@@ -1701,7 +2409,7 @@ async function handleReview(tokens, runtime, scopeId, signal) {
 			kind: "error",
 			text: "Usage: /pc review approve <candidate_id> <expected_version>"
 		};
-		return call(runtime, scopeId, "approve_artifact_candidate", {
+		return call(runtime, scopeId, "approve_candidate", {
 			candidate_id: candidateId,
 			expected_version: version
 		}, signal);
@@ -1714,7 +2422,7 @@ async function handleReview(tokens, runtime, scopeId, signal) {
 			kind: "error",
 			text: "Usage: /pc review reject <candidate_id> <expected_version> <reason>"
 		};
-		return call(runtime, scopeId, "reject_artifact_candidate", {
+		return call(runtime, scopeId, "reject_candidate", {
 			candidate_id: candidateId,
 			expected_version: version,
 			reason
@@ -1728,14 +2436,20 @@ async function handleReview(tokens, runtime, scopeId, signal) {
 async function handleDoctor(runtime, scopeId, signal) {
 	const live = await invokeOperation(runtime.client, "get_liveness", {}, scopeId, signal);
 	const ready = await invokeOperation(runtime.client, "get_readiness", {}, scopeId, signal);
-	const ok = live.ok && ready.ok;
+	const info = await invokeOperation(runtime.client, "get_server_info", {}, scopeId, signal);
+	const memory = info.ok ? memoryProtocolCheck(info.data?.feature_contracts) : {
+		...info,
+		recovery: "Memory compatibility is unverified. Check the discovery endpoint and its permissions. " + MEMORY_PROTOCOL_RECOVERY
+	};
+	const ok = live.ok && ready.ok && memory.ok;
 	return {
 		kind: ok ? "success" : "error",
 		text: formatResult({
 			ok,
 			data: {
 				live,
-				ready
+				ready,
+				memory
 			}
 		})
 	};
@@ -1795,9 +2509,11 @@ const DEFAULTS = {
 	allowInsecureHttp: false,
 	scopeId: void 0,
 	authorization: void 0,
+	promptRecall: true,
+	gatewayProvider: void 0,
 	capturePrompts: true,
-	requestTimeoutMs: 1e3,
-	httpBudgetMs: 4e3,
+	requestTimeoutMs: 3e3,
+	httpBudgetMs: 6e3,
 	maxBytes: 8e3,
 	flushOnCapture: false,
 	flushMaxCalls: 4
@@ -1850,7 +2566,9 @@ function resolveConfig(env = process.env) {
 		baseUrl: transport.baseUrl,
 		allowInsecureHttp: transport.allowInsecureHttp,
 		scopeId: envString(env, "POWERCONTEXT_OPENCODE_SCOPE_ID"),
-		authorization: envString(env, "POWERCONTEXT_OPENCODE_AUTHORIZATION"),
+		authorization: envString(env, "POWERCONTEXT_OPENCODE_AUTHORIZATION") ?? storedAuthorization("opencode", env, transport.baseUrl),
+		promptRecall: envBoolean(env, "POWERCONTEXT_OPENCODE_PROMPT_RECALL") ?? DEFAULTS.promptRecall,
+		gatewayProvider: envString(env, "POWERCONTEXT_OPENCODE_GATEWAY_PROVIDER"),
 		capturePrompts: envBoolean(env, "POWERCONTEXT_OPENCODE_CAPTURE_PROMPTS") ?? DEFAULTS.capturePrompts,
 		requestTimeoutMs,
 		httpBudgetMs,
@@ -1861,7 +2579,104 @@ function resolveConfig(env = process.env) {
 }
 
 //#endregion
+//#region src/git-worktree.ts
+const GIT_ARGUMENTS = [
+	"rev-parse",
+	"--show-toplevel",
+	"--path-format=absolute",
+	"--git-dir",
+	"--git-common-dir"
+];
+const UNKNOWN_FORMAT = "\n--path-format=absolute";
+const BARE_ARGUMENTS = ["rev-parse", "--is-bare-repository"];
+const runGit = promisify(execFile);
+/**
+* Return the paths whose workspace bindings apply to `directory`, the worktree's own first.
+*
+* The first path is the one the host has always keyed: with `gitRoot`, the Git top level as Git prints it, or
+* `directory` outside a work tree; otherwise `directory` itself. In a linked worktree of a non-bare repository, a
+* second path follows from the main worktree: its root with `gitRoot`, otherwise the path at `directory`'s position in
+* it. Each host keys both paths the way it keys the first, so the second matches a binding made in the main checkout,
+* and resolves them in this order, so the worktree's own binding wins. Binding and clearing use only the first.
+*
+* A linked worktree's Git directory differs from the common directory, and its main worktree is the parent of the
+* common directory when that directory is named `.git` and Git confirms that the repository is not bare. A main
+* checkout, including one whose Git directory is separate, gets no second path, and neither do bare repositories,
+* including one in a directory named `.git`, and submodules. A linked worktree of a checkout with a separate Git
+* directory falls back to the parent of that directory, since Git records no other main worktree. A second path that
+* is the same directory as `directory` is left out. Both Git calls together stay within `timeout`.
+*/
+async function workspacePaths(directory, gitRoot, timeout) {
+	const deadline = Date.now() + timeout;
+	const [top = "", gitDir = "", common = ""] = gitPaths(await gitOutput([
+		"-C",
+		directory,
+		...GIT_ARGUMENTS
+	], timeout));
+	const first = gitRoot && top ? top : directory;
+	const main = mainPath(directory, top, gitDir, common, gitRoot);
+	if (main === void 0) return [first];
+	return (await gitOutput([
+		"-C",
+		directory,
+		"--git-dir",
+		common,
+		...BARE_ARGUMENTS
+	], deadline - Date.now())).trim() === "false" ? [first, main] : [first];
+}
+async function gitOutput(args, timeout) {
+	if (timeout <= 0) return "";
+	try {
+		return (await runGit("git", args, {
+			encoding: "utf8",
+			timeout,
+			windowsHide: true
+		})).stdout;
+	} catch {
+		return "";
+	}
+}
+function gitPaths(output) {
+	const lines = output.replace(/\r\n/gu, "\n").replace(/\n+$/u, "");
+	const commonSplit = lines.lastIndexOf("\n");
+	const rest = commonSplit < 0 ? "" : lines.slice(0, commonSplit);
+	const gitDirSplit = rest.lastIndexOf("\n");
+	const head = gitDirSplit < 0 ? "" : rest.slice(0, gitDirSplit);
+	if (head.endsWith(UNKNOWN_FORMAT)) return [
+		head.slice(0, -23).trim(),
+		"",
+		""
+	];
+	return [
+		head.trim(),
+		rest.slice(gitDirSplit + 1),
+		lines.slice(commonSplit + 1)
+	];
+}
+function mainPath(directory, top, gitDir, common, gitRoot) {
+	if (!top || !gitDir || !common || !isAbsolute(gitDir) || !isAbsolute(common)) return void 0;
+	const commonDirectory = realPath(common);
+	if (realPath(gitDir) === commonDirectory || basename(commonDirectory) !== ".git") return void 0;
+	const mainRoot = dirname(commonDirectory);
+	const worktreeRoot = realPath(top);
+	if (mainRoot === worktreeRoot) return void 0;
+	if (gitRoot) return mainRoot;
+	const position = relative(worktreeRoot, realPath(directory));
+	if (position === ".." || position.startsWith(".." + sep) || isAbsolute(position)) return void 0;
+	const main = join(mainRoot, position);
+	return realPath(main) === realPath(directory) ? void 0 : main;
+}
+function realPath(path) {
+	try {
+		return realpathSync(path);
+	} catch {
+		return resolve(path);
+	}
+}
+
+//#endregion
 //#region src/scope.ts
+const GIT_TIMEOUT_MS = 500;
 function sessionBindingKey(sessionID) {
 	return {
 		integration: "opencode",
@@ -1876,12 +2691,16 @@ function workspaceBindingKey(cwd) {
 		external_id: createHash("sha256").update(resolve(cwd)).digest("hex")
 	};
 }
+/** Return the workspace keys that resolution tries in order, with a linked worktree's main checkout after its own. */
+async function workspaceBindingKeys(cwd) {
+	return (await workspacePaths(cwd, false, GIT_TIMEOUT_MS)).map(workspaceBindingKey);
+}
 async function resolveScopeId(client, input, signal) {
 	const sessionID = input.sessionID?.trim();
 	const cwd = input.cwd?.trim();
 	const bindingKeys = [];
 	if (sessionID) bindingKeys.push(sessionBindingKey(sessionID));
-	if (cwd) bindingKeys.push(workspaceBindingKey(cwd));
+	if (cwd) bindingKeys.push(...await workspaceBindingKeys(cwd));
 	const value = (await client.request("resolve_scope_binding", {
 		explicit_scope_id: input.configuredScopeId,
 		binding_keys: bindingKeys
@@ -1978,23 +2797,20 @@ var StatusTimeoutError = class extends Error {
 		this.name = "StatusTimeoutError";
 	}
 };
-function httpOutcome(status) {
+function httpOutcome(status, code) {
 	if (status === 401) return "authentication_failed";
-	if (status === 404) return "version_mismatch";
+	if (status === 404 && code === void 0) return "version_mismatch";
 	if (status === 503) return "server_unavailable";
 	return "invalid_response";
 }
-function scopeFailureOutcome(error) {
+function requestFailureOutcome(error) {
 	if (error instanceof StatusTimeoutError) return "server_unavailable";
-	if (error instanceof ServerResponseError) return httpOutcome(error.statusCode);
+	if (error instanceof ServerResponseError) return httpOutcome(error.statusCode, error.code);
 	if (error instanceof UnavailableError) return "server_unavailable";
 	return "invalid_response";
 }
-function statsFailureOutcome(result) {
-	if (result.code === "authentication_failed") return "authentication_failed";
-	if (result.code === "unavailable") return "server_unavailable";
-	if (typeof result.status === "number") return httpOutcome(result.status);
-	return "invalid_response";
+async function loadStats(client, period, scopeId, signal) {
+	return (await client.request("get_stats", scopedPayload("get_stats", { period }, scopeId), signal)).value;
 }
 function textNode(text, color, onMouseUp) {
 	const node = createElement("text");
@@ -2030,35 +2846,27 @@ async function loadStatuslineStatus(runtime, sessionID, cwd, signal) {
 	} catch (error) {
 		return {
 			connected: false,
-			label: failureLabel(scopeFailureOutcome(error))
+			label: failureLabel(requestFailureOutcome(error))
 		};
 	}
 	try {
-		const [today, month] = await Promise.all([withTimeout(invokeOperation(runtime.client, "get_stats", { period: "today" }, scopeId, signal), STATUS_TIMEOUT_MS), withTimeout(invokeOperation(runtime.client, "get_stats", { period: "30d" }, scopeId, signal), STATUS_TIMEOUT_MS)]);
-		if (!today.ok) return {
-			connected: false,
-			label: failureLabel(statsFailureOutcome(today))
-		};
-		if (!month.ok) return {
-			connected: false,
-			label: failureLabel(statsFailureOutcome(month))
-		};
-		const todayTotals = tokenTotals(today.data);
-		const monthTotals = tokenTotals(month.data);
+		const [today, month] = await Promise.all([withTimeout(loadStats(runtime.client, "today", scopeId, signal), STATUS_TIMEOUT_MS), withTimeout(loadStats(runtime.client, "30d", scopeId, signal), STATUS_TIMEOUT_MS)]);
+		const todayTotals = tokenTotals(today);
+		const monthTotals = tokenTotals(month);
 		if (!todayTotals || !monthTotals) return {
 			connected: false,
 			label: failureLabel("invalid_response")
 		};
 		return {
 			connected: true,
-			label: formatPowerContextStatus(today.data, month.data),
+			label: formatPowerContextStatus(today, month),
 			todayReduction: todayTotals.token_reduction,
 			monthReduction: monthTotals.token_reduction
 		};
 	} catch (error) {
 		return {
 			connected: false,
-			label: failureLabel(scopeFailureOutcome(error))
+			label: failureLabel(requestFailureOutcome(error))
 		};
 	}
 }

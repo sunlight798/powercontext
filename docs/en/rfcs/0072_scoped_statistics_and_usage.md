@@ -1,3 +1,8 @@
+---
+title: "RFC 0072: Scoped statistics and model usage"
+description: A proposal for Scope-level content counts, provider-reported model usage, and estimated recall token reduction through one statistics query.
+---
+
 - Proposal Name: `scoped_statistics_and_usage`
 - Start Date: 2026-08-04
 - RFC PR: [oceanbase/powercontext#72](https://github.com/oceanbase/powercontext/pull/72)
@@ -132,6 +137,12 @@ field, that field is `null`. A period total is `null` when any included non-empt
 Usage recording is best-effort and must not change the generation or embedding result. The implementation must not
 retry a recording operation when doing so could double-count.
 
+Ordinary operations enqueue usage without waiting for persistence at completion. A bounded consumer may batch records,
+preserving the original Scope, date, purpose, operation, known token subtotals, and completeness flags. Statistics reads
+flush the local recorder's accepted prefix within a bounded budget before opening their snapshot; shutdown also drains
+within a bounded budget. Neither boundary guarantees visibility of queues owned by other processes. Queue and loss
+observations count original records, including every record in a failed or indeterminate batch.
+
 ## Recall token semantics
 
 Recall accounting runs after final selection and truncation in `prepare_context`. The baseline is the primary text of
@@ -150,6 +161,12 @@ by `estimator_id` and `version`. `token_reduction = baseline_tokens - recalled_t
 reports context overhead instead of hiding it.
 
 Recall estimation and recording are best-effort and must not change the prepared context result.
+
+When returning prepared context, the built-in Runtime submits its final text, exact evidence references, and UTC
+date to a bounded in-process queue. A background consumer resolves lineage, estimates tokens, and writes the daily
+aggregate for each job. Statistics queries wait within a budget for accepted jobs before opening the read
+transaction, and graceful shutdown drains the queue within a budget. Queue saturation, job failure, and process
+exit can lead to undercounting. A statistics read can only wait for jobs accepted by its own process.
 
 ## Persistence
 

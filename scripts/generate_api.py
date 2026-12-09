@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+from copy import deepcopy
 from pathlib import Path
 from pprint import pformat
-from typing import Literal, TypedDict
+from typing import Literal, TypedDict, cast
 
 import yaml
 from datamodel_code_generator import GenerateConfig, InputFileType, generate
@@ -38,7 +39,7 @@ from fastapi.openapi.models import (
     Schema,
 )
 from fastapi.openapi.models import Operation as OpenAPIOperation
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = ROOT / "openapi" / "powercontext.yaml"
@@ -52,7 +53,7 @@ _MAX_CANDIDATE_EVIDENCE = 32
 _CANDIDATE_EVIDENCE_VALIDATOR = f"""
     @model_validator(mode="after")
     def _reject_excess_candidate_evidence(self):
-        if len(self.source_refs) + len(self.artifact_refs) > {_MAX_CANDIDATE_EVIDENCE}:
+        if len(self.source_refs or ()) + len(self.artifact_refs or ()) > {_MAX_CANDIDATE_EVIDENCE}:
             raise ValueError(  # noqa: TRY003
                 "source_refs and artifact_refs together must not exceed {_MAX_CANDIDATE_EVIDENCE} references"
             )
@@ -76,11 +77,17 @@ class _AccessRequirement(TypedDict):
     resolver: str
 
 
+class _FeatureContract(TypedDict):
+    version: dict[str, int]
+    operations: list[str]
+
+
 def generate_sources() -> dict[Path, str]:
     """Build every generated source without modifying the worktree."""
 
     try:
-        contract = OpenAPI.model_validate(yaml.safe_load(CONTRACT_PATH.read_text()))
+        raw_contract = _JSON_OBJECT_ADAPTER.validate_python(yaml.safe_load(CONTRACT_PATH.read_text()))
+        contract = OpenAPI.model_validate(raw_contract)
     except ValidationError as exc:
         raise ContractGenerationError(  # noqa: TRY003
             "OpenAPI contract",
@@ -92,11 +99,33 @@ def generate_sources() -> dict[Path, str]:
     contract_data = _JSON_OBJECT_ADAPTER.validate_python(
         contract.model_dump(mode="json", by_alias=True, exclude_none=True)
     )
+    if contract.openapi.startswith("3.0."):
+        _restore_openapi_30_exclusive_bounds(contract_data, raw_contract, contract)
     return {
-        MODELS_PATH: _generate_models(contract),
+        MODELS_PATH: _generate_models(contract, contract_data),
         OPERATIONS_PATH: _generate_operations(contract, contract.components.schemas),
         SCHEMA_PATH: _generate_schema(contract_data),
     }
+
+
+def _restore_openapi_30_exclusive_bounds(generated: JsonValue, source: JsonValue, model: object) -> None:
+    """Preserve 3.0 bounds that FastAPI's 3.1 Schema coerces to numeric values."""
+
+    if isinstance(generated, dict) and isinstance(source, dict) and isinstance(model, BaseModel):
+        if isinstance(model, Schema):
+            for key in source.keys() & {"exclusiveMinimum", "exclusiveMaximum"}:
+                generated[key] = source[key]
+        for name, field in type(model).model_fields.items():
+            key = field.alias or name
+            if key in generated and key in source:
+                _restore_openapi_30_exclusive_bounds(generated[key], source[key], vars(model)[name])
+    elif isinstance(generated, dict) and isinstance(source, dict) and isinstance(model, dict):
+        nested_models = cast(dict[str, object], model)
+        for key in generated.keys() & source.keys() & nested_models.keys():
+            _restore_openapi_30_exclusive_bounds(generated[key], source[key], nested_models[key])
+    elif isinstance(generated, list) and isinstance(source, list) and isinstance(model, list):
+        for generated_item, source_item, nested in zip(generated, source, model, strict=True):
+            _restore_openapi_30_exclusive_bounds(generated_item, source_item, nested)
 
 
 def main() -> None:
@@ -117,13 +146,33 @@ def main() -> None:
 
 def _generate_models(
     contract: OpenAPI,
+    contract_data: dict[str, JsonValue],
 ) -> str:
     transport_contract = contract.model_copy(deep=True)
     transport_contract.paths = {}
     if transport_contract.components is None or transport_contract.components.schemas is None:
         raise ContractGenerationError("components.schemas", None)
+    contract_schemas = transport_contract.components.schemas
+    exclusive_schemas = {
+        name: schema
+        for name, schema in contract_schemas.items()
+        if isinstance(schema, Schema) and (schema.model_extra or {}).get("x-powercontext-exclusive-fields")
+    }
+    # Keep address alternatives as fields in the SDK; the generated validator retains their exclusivity.
+    transport_data = deepcopy(contract_data)
+    transport_data["paths"] = {}
+    components = _JSON_OBJECT_ADAPTER.validate_python(transport_data["components"])
+    transport_schemas = _JSON_OBJECT_ADAPTER.validate_python(components["schemas"])
+    _normalize_nullable_references(transport_schemas)
+    _inline_artifact_read_family(contract_schemas, transport_schemas)
+    for name in exclusive_schemas:
+        schema_data = _JSON_OBJECT_ADAPTER.validate_python(transport_schemas[name])
+        schema_data.pop("oneOf", None)
+        transport_schemas[name] = schema_data
+    components["schemas"] = transport_schemas
+    transport_data["components"] = components
     result = generate(
-        transport_contract.model_dump(mode="json", by_alias=True, exclude_none=True),
+        transport_data,
         config=GenerateConfig(
             input_filename="openapi/powercontext.yaml",
             input_file_type=InputFileType.OpenAPI,
@@ -142,8 +191,294 @@ def _generate_models(
     )
     if not isinstance(result, str):
         raise ContractGenerationError("model generator output", result)  # noqa: TRY003
-    evidence_models = _candidate_evidence_models(transport_contract.components.schemas)
-    return _with_candidate_evidence_limits(_with_nested_model_defaults(f"{result.rstrip()}\n"), evidence_models)
+    evidence_models = _candidate_evidence_models(contract_schemas)
+    source = _with_nested_model_defaults(f"{result.rstrip()}\n")
+    source = _with_code_validation(source, contract_schemas)
+    source = _with_wire_compatible_defaults(source, contract_schemas)
+    source = _with_exclusive_fields(source, exclusive_schemas)
+    source = _with_artifact_search_validation(source, contract_schemas)
+    source = _with_family_dispatch(source, contract_schemas)
+    return _with_candidate_evidence_limits(source, evidence_models)
+
+
+def _normalize_nullable_references(schemas: dict[str, JsonValue]) -> None:
+    """Generate Python T | None for a reference union with an explicit null-only schema.
+
+    The model generator otherwise wraps JSON null in a RootModel instead of returning None.
+    Keep the published OpenAPI schema intact.
+    """
+    null_schema = {"type": "string", "nullable": True, "enum": [None]}
+    for schema in schemas.values():
+        properties = schema.get("properties") if isinstance(schema, dict) else None
+        if not isinstance(properties, dict):
+            continue
+        for name, field in properties.items():
+            if not isinstance(field, dict):
+                continue
+            branches = field.get("anyOf")
+            if not isinstance(branches, list) or len(branches) != 2 or null_schema not in branches:
+                continue
+            other = branches[1] if branches[0] == null_schema else branches[0]
+            if isinstance(other, dict) and set(other) == {"$ref"} and isinstance(other["$ref"], str):
+                normalized = {key: value for key, value in field.items() if key != "anyOf"}
+                normalized["$ref"] = other["$ref"]
+                normalized["nullable"] = True
+                properties[name] = normalized
+
+
+def _inline_artifact_read_family(
+    schemas: dict[str, Schema | Reference], transport_schemas: dict[str, JsonValue]
+) -> None:
+    """Keep read families as strings, including custom values, instead of scalar RootModels."""
+
+    family_schema = schemas.get("ArtifactReadFamily")
+    if family_schema is None:
+        return
+    if not isinstance(family_schema, Schema):
+        raise ContractGenerationError("ArtifactReadFamily schema", family_schema)  # noqa: TRY003
+    family_data = _JSON_OBJECT_ADAPTER.validate_python(
+        family_schema.model_dump(mode="json", by_alias=True, exclude_none=True)
+    )
+    for name in ("ArtifactCollectionItem", "ArtifactRevision"):
+        schema = schemas.get(name)
+        if not isinstance(schema, Schema) or schema.properties is None:
+            raise ContractGenerationError("Artifact read schema", name)  # noqa: TRY003
+        schema.properties["family"] = family_schema.model_copy(deep=True)
+        schema_data = _JSON_OBJECT_ADAPTER.validate_python(transport_schemas[name])
+        properties = schema_data.get("properties")
+        if not isinstance(properties, dict):
+            raise ContractGenerationError("Artifact read schema properties", name)  # noqa: TRY003
+        properties["family"] = family_data
+        transport_schemas[name] = schema_data
+
+
+def _with_exclusive_fields(source: str, schemas: dict[str, Schema]) -> str:
+    for name, schema in schemas.items():
+        fields = (schema.model_extra or {})["x-powercontext-exclusive-fields"]
+        if not isinstance(fields, list) or not all(isinstance(field, str) for field in fields):
+            raise ContractGenerationError("x-powercontext-exclusive-fields", fields)
+        source = _with_model_validator_import(source)
+        header = f"class {name}(BaseModel):"
+        start = source.find(header)
+        if start < 0:
+            raise ContractGenerationError("generated model class", name)  # noqa: TRY003
+        next_class = source.find("\nclass ", start + len(header))
+        insert_at = next_class if next_class >= 0 else len(source.rstrip())
+        validator = f"""
+    @model_validator(mode="after")
+    def _validate_exclusive_fields(self):
+        fields = {tuple(fields)!r}
+        present = tuple(field for field in fields if field in self.model_fields_set)
+        if len(present) != 1 or getattr(self, present[0]) is None:
+            raise ValueError("exactly one non-null address is required")  # noqa: TRY003
+        return self
+"""
+        source = f"{source[:insert_at].rstrip()}\n{validator.rstrip()}\n\n{source[insert_at:].lstrip()}"
+    return source
+
+
+def _with_family_dispatch(source: str, schemas: dict[str, Schema | Reference]) -> str:
+    """Select a built-in or plugin branch by family name, so built-in bodies keep their own validation.
+
+    A plugin branch accepts any family name and content object, so plain union matching would
+    let an invalid built-in body pass as a plugin body.
+    """
+
+    for name, schema in schemas.items():
+        if not isinstance(schema, Schema):
+            continue
+        dispatch = (schema.model_extra or {}).get("x-powercontext-family-dispatch")
+        if dispatch is None:
+            continue
+        builtin, plugin = dispatch["builtin"], dispatch["plugin"]
+        builtin_schema = schemas[builtin]
+        if not isinstance(builtin_schema, Schema) or builtin_schema.discriminator is None:
+            raise ContractGenerationError("x-powercontext-family-dispatch", builtin)
+        families = sorted((builtin_schema.discriminator.mapping or {}).keys())
+        snake = "".join(f"_{char.lower()}" if char.isupper() else char for char in name)
+        union = f"        {builtin} | {plugin},\n"
+        start = source.find(f"class {name}(RootModel[{builtin} | {plugin}]):")
+        at = source.find(union, start)
+        if start < 0 or at < 0:
+            raise ContractGenerationError("generated family dispatch model", name)  # noqa: TRY003
+        source = (
+            source[:at]
+            + f'        Annotated[{builtin}, UnionTag("builtin")] | Annotated[{plugin}, UnionTag("plugin")],\n'
+            + f"        Discriminator({snake}_branch),\n"
+            + source[at + len(union) :]
+        )
+        helper = f"""
+
+{snake.upper()}_BUILTIN_FAMILIES = frozenset({families!r})
+
+
+def {snake}_branch(value: Any) -> str:
+    family = value.get("family") if isinstance(value, dict) else getattr(value, "family", None)
+    return "plugin" if isinstance(family, str) and family not in {snake.upper()}_BUILTIN_FAMILIES else "builtin"
+"""
+        source = source[:start].rstrip() + "\n" + helper + "\n\n" + source[start:]
+        # The contract has its own Tag schema, so pydantic's Tag needs another name here.
+        for imported in ("Discriminator", "Tag as UnionTag"):
+            if f"    {imported},\n" not in source:
+                source = source.replace("from pydantic import (\n", f"from pydantic import (\n    {imported},\n", 1)
+    return source
+
+
+def _with_artifact_search_validation(source: str, schemas: dict[str, Schema | Reference]) -> str:
+    """Keep Artifact search's omission, trim, and finite-number semantics in generated models."""
+
+    for name, schema in schemas.items():
+        if not isinstance(schema, Schema):
+            continue
+        kind = (schema.model_extra or {}).get("x-powercontext-artifact-search-validation")
+        if kind is None:
+            continue
+        if kind not in {"request", "fusion", "score"}:
+            raise ContractGenerationError("x-powercontext-artifact-search-validation", kind)
+        if "    field_validator,\n" not in source:
+            source = source.replace("from pydantic import (\n", "from pydantic import (\n    field_validator,\n", 1)
+        header = f"class {name}(BaseModel):"
+        start = source.find(header)
+        if start < 0:
+            raise ContractGenerationError("generated Artifact search model", name)  # noqa: TRY003
+        next_class = source.find("\nclass ", start + len(header))
+        insert_at = next_class if next_class >= 0 else len(source.rstrip())
+        validator = """
+    @field_validator("*", mode="after")
+    @classmethod
+    def _reject_invalid_search_value(cls, value: Any) -> Any:
+        from math import isfinite
+        from pydantic import ValidationError
+        from pydantic_core import InitErrorDetails
+
+        if value is None:
+            raise ValueError("omit the field instead of sending null")  # noqa: TRY003
+        errors: list[InitErrorDetails] = []
+        pending: list[tuple[Any, tuple[str | int, ...]]] = [(value, ())]
+        visited: set[int] = set()
+        while pending:
+            item, path = pending.pop()
+            if isinstance(item, float) and not isfinite(item):
+                errors.append({"type": "finite_number", "loc": path, "input": item})
+            elif isinstance(item, (dict, list, tuple)) and id(item) not in visited:
+                visited.add(id(item))
+                entries = item.items() if isinstance(item, dict) else enumerate(item)
+                pending.extend((nested, (*path, key)) for key, nested in entries)
+        if errors:
+            raise ValidationError.from_exception_data(cls.__name__, errors)
+        return value
+"""
+        if kind == "request":
+            validator = (
+                """
+    @field_validator("query", mode="before")
+    @classmethod
+    def _trim_search_query(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+"""
+                + validator
+            )
+        source = f"{source[:insert_at].rstrip()}\n{validator.rstrip()}\n\n{source[insert_at:].lstrip()}"
+    return source
+
+
+def _with_code_validation(source: str, schemas: dict[str, Schema | Reference]) -> str:
+    """Preserve semantic constraints that OpenAPI 3.0 cannot express natively."""
+    validators = {
+        "operation": "validate_code_operation(self.model_dump())",
+        "query": "validate_code_query(self.operation.kind, self.expected_fingerprint, self.before_fingerprint)",
+    }
+    for name, schema in schemas.items():
+        if not isinstance(schema, Schema):
+            continue
+        kind = (schema.model_extra or {}).get("x-powercontext-code-validation")
+        if kind is None:
+            continue
+        if kind not in validators:
+            raise ContractGenerationError("x-powercontext-code-validation", kind)
+        source = _with_model_validator_import(source)
+        header = f"class {name}(BaseModel):"
+        start = source.find(header)
+        if start < 0:
+            raise ContractGenerationError("generated model class", name)  # noqa: TRY003
+        next_class = source.find("\nclass ", start + len(header))
+        insert_at = next_class if next_class >= 0 else len(source.rstrip())
+        validator = f"""
+    @model_validator(mode="after")
+    def _validate_code_{kind}(self):
+        from powercontext._code_validation import validate_code_{kind}
+
+        {validators[kind]}
+        return self
+"""
+        source = f"{source[:insert_at].rstrip()}\n{validator.rstrip()}\n\n{source[insert_at:].lstrip()}"
+    return source
+
+
+def _with_wire_compatible_defaults(source: str, schemas: dict[str, Schema | Reference]) -> str:
+    """Omit absent extension fields for older readers and validate Source line ranges."""
+
+    for name, schema in schemas.items():
+        if not isinstance(schema, Schema):
+            continue
+        is_range = (schema.model_extra or {}).get("x-powercontext-source-line-range")
+        if is_range:
+            field = "heading_path"
+        elif name in {"SourceReference", "SourceTypeReference", "DreamSourceReference"}:
+            field = "locator"
+        elif name == "Candidate":
+            field = "auto_approved_by"
+        else:
+            continue
+        header = f"class {name}(BaseModel):"
+        start = source.find(header)
+        if start < 0:
+            raise ContractGenerationError("generated model class", name)  # noqa: TRY003
+        next_class = source.find("\nclass ", start + len(header))
+        end = next_class if next_class >= 0 else len(source.rstrip())
+        block = source[start:end]
+        lines = block.splitlines(keepends=True)
+        tree = ast.parse(block)
+        model = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+        declaration = next(
+            node
+            for node in model.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == field
+        )
+        # The generator may wrap a field in Annotated/Field for its description or bounds.
+        # Only replace its default, retaining all generated constraints.
+        if declaration.value is None:
+            raise ContractGenerationError("generated model default", field)  # noqa: TRY003
+        line = declaration.value.lineno - 1
+        old = lines[line]
+        lines[line] = (
+            old[: declaration.value.col_offset]
+            + "Field(default=None, exclude_if=lambda value: value is None)"
+            + old[declaration.value.end_col_offset :]
+        )
+        block = "".join(lines)
+        if is_range:
+            source = _with_model_validator_import(source)
+            # Import insertion changes offsets; locate the same class again.
+            start = source.index(header)
+            next_class = source.find("\nclass ", start + len(header))
+            end = next_class if next_class >= 0 else len(source.rstrip())
+            block = (
+                block.rstrip()
+                + """
+
+    @model_validator(mode="after")
+    def _validate_source_line_range(self):
+        from powercontext.sources import SourceLineRangeLocator
+
+        SourceLineRangeLocator.model_validate(self.model_dump(mode="json"))
+        return self
+
+
+"""
+            )
+        source = source[:start] + block + source[end:]
+    return source
 
 
 def _with_nested_model_defaults(source: str) -> str:
@@ -192,6 +527,7 @@ def _generate_operations(
 ) -> str:
     imports: set[tuple[str, str]] = set()
     operations: list[str] = []
+    feature_operations: list[tuple[str, OpenAPIOperation]] = []
     for path, path_item in (contract.paths or {}).items():
         if isinstance(path_item, dict):
             path_item = PathItem.model_validate(path_item)
@@ -203,6 +539,7 @@ def _generate_operations(
             if operation.operationId is None or operation.summary is None:
                 raise ContractGenerationError("operation metadata", path)  # noqa: TRY003
             operation_id = operation.operationId
+            feature_operations.append((operation_id, operation))
             access = _access_requirement(operation, operation_id)
             parameters = _operation_parameters(path_item, operation)
             request_model = _request_model(operation, parameters, schemas)
@@ -241,6 +578,7 @@ def _generate_operations(
                 )
             )
 
+    feature_contracts = _feature_contracts(contract, feature_operations)
     import_lines = "\n".join(f"from {module} import {name}" for module, name in sorted(imports))
     rendered_operations = "\n\n".join(operations)
     source = f"""# generated from openapi/powercontext.yaml; do not edit.
@@ -257,6 +595,7 @@ OPENAPI_VERSION = {contract.openapi!r}
 API_TITLE = {contract.info.title!r}
 API_DESCRIPTION = {contract.info.description!r}
 API_VERSION = {contract.info.version!r}
+FEATURE_CONTRACTS: dict[str, dict[str, JsonValue]] = {pformat(feature_contracts, sort_dicts=False)}
 
 RequestT = TypeVar("RequestT")
 ResponseT = TypeVar("ResponseT")
@@ -294,6 +633,42 @@ class AccessRequirement(BaseModel):
         encoding="utf-8",
     )
     return f"{formatter.format_code(source).rstrip()}\n"
+
+
+def _feature_contracts(
+    contract: OpenAPI, operations: list[tuple[str, OpenAPIOperation]]
+) -> dict[str, _FeatureContract]:
+    """Validate and collect feature versions and membership from the wire contract."""
+
+    versions = (contract.model_extra or {}).get("x-powercontext-feature-contracts", {})
+    if not isinstance(versions, dict):
+        raise ContractGenerationError("x-powercontext-feature-contracts", versions)
+    features: dict[str, _FeatureContract] = {}
+    for name, version in versions.items():
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(version, dict)
+            or set(version) != {"major", "minor"}
+            or any(type(value) is not int or value < 0 for value in version.values())
+            or version["major"] < 1
+        ):
+            raise ContractGenerationError("feature version", {name: version})  # noqa: TRY003
+        features[name] = {"version": version, "operations": []}
+    for operation_id, operation in operations:
+        memberships = (operation.model_extra or {}).get("x-powercontext-feature-contracts", [])
+        if (
+            not isinstance(memberships, list)
+            or any(not isinstance(name, str) or name not in features for name in memberships)
+            or len(memberships) != len(set(memberships))
+        ):
+            raise ContractGenerationError(f"feature membership for {operation_id}", memberships)  # noqa: TRY003
+        for name in memberships:
+            features[name]["operations"].append(operation_id)
+    for name, feature in features.items():
+        if not feature["operations"]:
+            raise ContractGenerationError("feature without operations", name)  # noqa: TRY003
+    return features
 
 
 def _generate_schema(contract: dict[str, JsonValue]) -> str:
@@ -342,11 +717,6 @@ def _with_candidate_evidence_limits(source: str, model_names: tuple[str, ...]) -
         next_class = updated.find("\nclass ", start + len(class_header))
         insert_at = next_class if next_class >= 0 else len(updated.rstrip())
         validator = _CANDIDATE_EVIDENCE_VALIDATOR
-        if "    memory_citations:" in updated[start:insert_at]:
-            validator = validator.replace(
-                "len(self.source_refs) + len(self.artifact_refs)",
-                "len(self.source_refs) + len(self.artifact_refs) + len(self.memory_citations or ())",
-            )
         updated = f"{updated[:insert_at].rstrip()}\n{validator.rstrip()}\n\n{updated[insert_at:].lstrip()}"
     formatter = CodeFormatter(
         python_version=PythonVersion.PY_311,
@@ -358,6 +728,8 @@ def _with_candidate_evidence_limits(source: str, model_names: tuple[str, ...]) -
 
 
 def _with_model_validator_import(source: str) -> str:
+    if " model_validator," in source or "import model_validator" in source:
+        return source
     single_line_import = "from pydantic import BaseModel, ConfigDict, Field,"
     if single_line_import in source:
         return source.replace(

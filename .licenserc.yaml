@@ -40,36 +40,58 @@ header:
     - 'examples/jupyter/*.ipynb'
     - '**/*.svg'
     - '.github/**'
+    - 'plugins/knowledge-base/frontend/.npmrc'
     - '**/.gitignore'
     - '**/.dockerignore'
+    - '**/.pluginignore'
     - '**/.env.example'
+    - '**/*.example.env'
     - '**/LICENSE'
     - 'NOTICE'
     - '**/LICENSE.oceanbase-design'
     - '**/*.lock'
     - '**/*-lock.yaml'
     - '**/*.lockb'
-    - 'benchmark/locomo/dataset/**'
-    - 'benchmark/locomo/results/**'
+    - 'evaluation/memory/locomo/dataset/**'
+    - 'evaluation/memory/locomo/results/**'
+    - 'evaluation/memory/locomo_plus/results/**'
     - 'tox.ini'
     - 'Makefile'
     - 'zensical.toml'
     - '.pre-commit-config.yaml'
     - 'docker/**'
+    # Directory symlink aliases are checked at their packaged resource paths.
+    - 'deploy/observability/collector'
+    - 'deploy/observability/gateway'
+    - 'deploy/observability/grafana'
+    - 'deploy/observability/prometheus'
     - 'theme/powercontext/assets/images/**'
     - 'theme/powercontext/assets/stylesheets/pygments-github-dark.css'
     - '**/py.typed'
     - 'src/powercontext/http/_generated/**'
     # Vendored distributions retain their upstream licenses and copyright notices.
+    - 'LICENSES/**'
+    # Protocol recordings and upstream notices retain their original bytes and licenses.
+    - 'gateway/crates/pc-gateway-app/tests/fixtures/**'
+    - 'src/powercontext/builtin/artifacts/lexical_data/*.txt'
+    # This prompt is sent verbatim to the model; a license header would change its instructions.
+    - 'gateway/crates/pc-gateway-app/src/default_steering.txt'
+    # Frozen benchmark instructions must retain their exact bytes for reproducibility.
+    - 'docs/benchmarks/token-savings/steering.txt'
     - 'src/powercontext/server/dashboard/static/vendor/**'
     - '.gitattributes'
     - '**/*.service.in'
     - '**/*.jsonl'
     # license-eye cannot determine the comment style of patch files.
     - '**/*.patch'
+    # PEM has no comment style; these are test-only self-signed certificates and keys.
+    - 'tests/fixtures/*.pem'
     # license-eye cannot determine the comment style of Mermaid diagrams.
     - '**/*.mermaid'
     # license-eye cannot determine the comment style of uv requirements files.
     - 'e2e/bub/source-overrides.txt'
+    - 'tests/release_upgrades/compatibility-constraints.txt'
+    - 'integrations/dify/plugin/requirements.txt'
+    - 'integrations/dify/plugin/.difyignore'
 
   comment: on-failure

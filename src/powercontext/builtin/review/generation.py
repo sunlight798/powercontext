@@ -22,6 +22,7 @@ from typing import TypeAlias
 from pydantic import BaseModel
 
 from powercontext.artifacts import Artifact, ArtifactRef
+from powercontext.builtin.artifacts.atomic_memory.models import AtomicMemory, AtomicMemoryStateValue
 from powercontext.builtin.artifacts.experience import Experience, ExperienceContent, ExperienceGenerator
 from powercontext.builtin.artifacts.generation import (
     MAX_GENERATION_EVIDENCE_CHARS,
@@ -31,13 +32,17 @@ from powercontext.builtin.artifacts.generation import (
 )
 from powercontext.builtin.artifacts.prompt.service import ScopedPrompts, current_prompt, prompt_operation
 from powercontext.builtin.artifacts.skill import Skill, SkillContent, SkillGenerator
+from powercontext.builtin.evidence.resolver import AuthorizationContext, EvidenceAuthorizer
+from powercontext.builtin.inference.budget import hard_limit_decision
+from powercontext.builtin.inference.errors import InferenceBudgetExceededError
 from powercontext.builtin.persistence.artifacts import ArtifactRepository
+from powercontext.builtin.persistence.atomic_memory import AtomicMemoryStateRepository
 from powercontext.builtin.persistence.database import AsyncDatabase
 from powercontext.builtin.persistence.errors import RepositoryNotFoundError
 from powercontext.builtin.persistence.generation_sources import GenerationSourceAccess
 from powercontext.builtin.review.errors import InvalidCandidateError
-from powercontext.builtin.review.models import ArtifactCandidate
-from powercontext.builtin.review.service import ReviewService
+from powercontext.builtin.review.models import Candidate
+from powercontext.builtin.review.service import CandidateCommitHook, ReviewService
 from powercontext.errors import PowerContextError
 from powercontext.sources import Source, SourceRef
 
@@ -58,11 +63,11 @@ class GenerationCapabilityUnavailableError(PowerContextError, RuntimeError):
         super().__init__(f"{family} generation is not configured")
 
 
-GeneratedCandidate: TypeAlias = ArtifactCandidate[ExperienceContent] | ArtifactCandidate[SkillContent]
+GeneratedCandidate: TypeAlias = Candidate[ExperienceContent] | Candidate[SkillContent]
 
 
 class GeneratedCandidateResult(BaseModel):
-    """A pending Candidate or an explicit semantic no-op."""
+    """A generated Candidate with its committed status, or an explicit semantic no-op."""
 
     candidate: GeneratedCandidate | None = None
 
@@ -94,6 +99,11 @@ class ReviewedGenerationService:
         self._review = review
         self._experience_generator = experience_generator
         self._skill_generator = skill_generator
+        self._authorize: EvidenceAuthorizer | None = None
+
+    def configure_authorization(self, authorize: EvidenceAuthorizer, context: AuthorizationContext) -> None:
+        self._authorize = authorize
+        self._review.configure_authorization(authorize, context)
 
     @prompt_operation("experience.generate")
     async def experience(
@@ -103,12 +113,13 @@ class ReviewedGenerationService:
         artifacts: tuple[ArtifactRef, ...],
         target: ArtifactRef | None,
         reason: str | None,
+        on_commit: CandidateCommitHook | None = None,
     ) -> GeneratedCandidateResult:
         if self._experience_generator is None:
             raise GenerationCapabilityUnavailableError(Experience.family)
         if target is not None and target.family != Experience.family:
             raise InvalidCandidateError("target", "must identify an Experience")
-        evidence = await self._evidence(sources, artifacts)
+        evidence = await self._evidence(sources, artifacts, operation="experience.generate")
         proposal = await self._experience_generator.generate(_generation_input(evidence, target))
         if proposal is None:
             return GeneratedCandidateResult()
@@ -118,6 +129,7 @@ class ReviewedGenerationService:
             artifacts=_with_prompt_lineage(artifacts, "experience.generate"),
             target=target,
             reason=reason,
+            **({"on_commit": on_commit} if on_commit is not None else {}),
         )
         return GeneratedCandidateResult(candidate=candidate)
 
@@ -130,11 +142,12 @@ class ReviewedGenerationService:
         artifacts: tuple[ArtifactRef, ...],
         target: ArtifactRef | None,
         reason: str | None,
+        on_commit: CandidateCommitHook | None = None,
     ) -> GeneratedCandidateResult:
         if self._skill_generator is None:
             raise GenerationCapabilityUnavailableError(Skill.family)
         validate_skill_lineage(origin, sources, artifacts, target)
-        evidence = await self._evidence(sources, artifacts)
+        evidence = await self._evidence(sources, artifacts, operation="skill.generate")
         proposal = await self._skill_generator.generate(_generation_input(evidence, target))
         if proposal is None:
             return GeneratedCandidateResult()
@@ -144,6 +157,7 @@ class ReviewedGenerationService:
             artifacts=_with_prompt_lineage(artifacts, "skill.generate"),
             target=target,
             reason=reason,
+            **({"on_commit": on_commit} if on_commit is not None else {}),
         )
         return GeneratedCandidateResult(candidate=candidate)
 
@@ -151,17 +165,26 @@ class ReviewedGenerationService:
         self,
         sources: tuple[SourceRef, ...],
         artifacts: tuple[ArtifactRef, ...],
+        *,
+        operation: str,
     ) -> tuple[GenerationEvidence, ...]:
         evidence: list[GenerationEvidence] = []
+        if self._authorize is not None:
+            for ref in (*sources, *artifacts):
+                await self._authorize(ref)
         try:
             async with self._database.transaction() as connection:
                 source_rows = await self._sources.require_for_generation(connection, self._scope_id, sources)
-                evidence.extend(_source_evidence(row.ref, row.value) for row in source_rows)
+                evidence.extend(_source_evidence(row.ref, row.value, operation=operation) for row in source_rows)
                 for ref in artifacts:
                     if ref.family == "prompt":
                         raise InvalidCandidateError("evidence", "Prompt configuration is not factual evidence")
                     artifact = await self._artifacts.get(connection, self._scope_id, ref)
-                    evidence.append(_artifact_evidence(ref, artifact))
+                    if isinstance(artifact, AtomicMemory):
+                        state = await AtomicMemoryStateRepository().get(connection, self._scope_id, ref.artifact_id)
+                        if state.state is not AtomicMemoryStateValue.ACTIVE:
+                            raise InvalidCandidateError("evidence", "Atomic Memory is not active")
+                    evidence.append(_artifact_evidence(ref, artifact, operation=operation))
         except RepositoryNotFoundError as error:
             raise InvalidCandidateError("evidence", "reference is not available in this scope") from error
         if not evidence:
@@ -176,29 +199,42 @@ def _with_prompt_lineage(artifacts: tuple[ArtifactRef, ...], key: str) -> tuple[
     return (*artifacts, selection.artifact)
 
 
-def _source_evidence(ref: SourceRef, source: Source) -> GenerationEvidence:
+def _source_evidence(ref: SourceRef, source: Source, *, operation: str) -> GenerationEvidence:
     return _bounded_evidence(
         evidence_id=f"source:{ref.source_type}/{ref.source_id}",
         kind=GenerationEvidenceKind.SOURCE,
         content=source.model_dump_json(),
+        operation=operation,
     )
 
 
-def _artifact_evidence(ref: ArtifactRef, artifact: Artifact[BaseModel]) -> GenerationEvidence:
+def _artifact_evidence(ref: ArtifactRef, artifact: Artifact[BaseModel], *, operation: str) -> GenerationEvidence:
     return _bounded_evidence(
         evidence_id=f"artifact:{ref.family}/{ref.artifact_id}@{ref.revision}",
         kind=GenerationEvidenceKind.ARTIFACT,
         content=artifact.model_dump_json(),
+        operation=operation,
     )
 
 
-def _bounded_evidence(*, evidence_id: str, kind: GenerationEvidenceKind, content: str) -> GenerationEvidence:
-    return GenerationEvidence(
-        evidence_id=evidence_id,
-        kind=kind,
-        content=content[:MAX_GENERATION_EVIDENCE_CHARS],
-        truncated=len(content) > MAX_GENERATION_EVIDENCE_CHARS,
-    )
+def _bounded_evidence(
+    *,
+    evidence_id: str,
+    kind: GenerationEvidenceKind,
+    content: str,
+    operation: str,
+) -> GenerationEvidence:
+    if len(content) > MAX_GENERATION_EVIDENCE_CHARS:
+        raise InferenceBudgetExceededError(
+            hard_limit_decision(
+                operation=operation,
+                dimension="input_bytes",
+                estimated_value=len(content),
+                limit_value=MAX_GENERATION_EVIDENCE_CHARS,
+                unit="characters",
+            )
+        )
+    return GenerationEvidence(evidence_id=evidence_id, kind=kind, content=content)
 
 
 def _generation_input(

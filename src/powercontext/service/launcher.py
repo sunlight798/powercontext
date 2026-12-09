@@ -22,14 +22,16 @@ import sys
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 from urllib.parse import urlsplit
 
-from powercontext.server.configuration import ServerConfigurationError, server_settings_context
+from powercontext.env_file import environment_context
 from powercontext.service.environment import ProtectedEnvironmentFileError, load_protected_environment_file
 from powercontext.service.model import EnvironmentFileIdentity, ProbeState
-from powercontext.service.probe import probe_server
 from powercontext.transport import is_loopback_host
+
+if TYPE_CHECKING:
+    from powercontext.server.settings import ServerLoggingConfig
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +57,7 @@ def main(arguments: list[str] | None = None) -> int:
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--data-dir", required=True, type=Path)
     parser.add_argument("--env-file", type=Path)
+    parser.add_argument("--observability-home", type=Path)
     parser.add_argument("--env-file-device", type=int)
     parser.add_argument("--env-file-inode", type=int)
     parser.add_argument("--env-file-size", type=int)
@@ -66,13 +69,34 @@ def main(arguments: list[str] | None = None) -> int:
     parser.add_argument("--stderr", type=Path)
     options = parser.parse_args(arguments)
 
+    from powercontext.server.configuration import ServerConfigurationError, server_settings_context
+    from powercontext.service.probe import probe_server
+
     try:
         with _redirect_output(options.stdout, options.stderr):
             environment: dict[str, str] | None = None
             if options.env_file is not None:
                 identity = _environment_identity(options)
                 environment = load_protected_environment_file(options.env_file, expected=identity).values
-            with server_settings_context(environment=environment, data_dir=options.data_dir) as settings:
+            observability_environment = (
+                {"POWERCONTEXT_OBSERVABILITY_HOME": str(options.observability_home)}
+                if options.observability_home is not None
+                else {}
+            )
+            with (
+                environment_context(observability_environment, override=True),
+                server_settings_context(
+                    environment=environment,
+                    data_dir=options.data_dir,
+                    observability=options.observability_home is not None,
+                ) as settings,
+            ):
+                if settings.http.uds is not None:
+                    raise ServerConfigurationError(  # noqa: TRY301
+                        ValueError(
+                            "personal services require a TCP Server listener; use 'powercontext server run' for UDS"
+                        )
+                    )
                 expected = _endpoint(settings.http.host, settings.http.port)
                 if expected != options.endpoint or not is_loopback_host(settings.http.host):
                     logger.error(
@@ -89,6 +113,7 @@ def main(arguments: list[str] | None = None) -> int:
                 # Help and preflight exits do not need the Server runtime dependencies.
                 from powercontext.server import cli as server_cli
 
+                settings.logging = _service_logging(settings.logging, redirected=options.stdout is not None)
                 server_cli._run_configured_server(settings)
                 return 0
     except (ProtectedEnvironmentFileError, ServerConfigurationError) as error:
@@ -104,19 +129,33 @@ def main(arguments: list[str] | None = None) -> int:
         return 1
 
 
+def _service_logging(config: ServerLoggingConfig, *, redirected: bool) -> ServerLoggingConfig:
+    """Give file-backed native services bounded logs without duplicating stdout."""
+
+    if not redirected and sys.platform != "darwin":
+        return config
+    return config if "file" in config.model_fields_set else config.model_copy(update={"file": True})
+
+
 def _environment_identity(options: argparse.Namespace) -> EnvironmentFileIdentity:
-    fields = {
-        "device": options.env_file_device,
-        "inode": options.env_file_inode,
-        "size": options.env_file_size,
-        "modified_ns": options.env_file_modified_ns,
-        "owner_uid": options.env_file_owner_uid,
-        "mode": options.env_file_mode,
-        "owner_sid": options.env_file_owner_sid,
-    }
-    if any(value is None for name, value in fields.items() if name != "owner_sid"):
+    if (
+        options.env_file_inode is None
+        or options.env_file_size is None
+        or options.env_file_modified_ns is None
+        or options.env_file_owner_uid is None
+        or options.env_file_mode is None
+    ):
         raise ProtectedEnvironmentFileError("the installed --env-file identity is incomplete")  # noqa: TRY003
-    return EnvironmentFileIdentity(path=str(options.env_file), **fields)
+    return EnvironmentFileIdentity(
+        path=str(options.env_file),
+        inode=options.env_file_inode,
+        size=options.env_file_size,
+        modified_ns=options.env_file_modified_ns,
+        owner_uid=options.env_file_owner_uid,
+        mode=options.env_file_mode,
+        owner_sid=options.env_file_owner_sid,
+        device=options.env_file_device,
+    )
 
 
 def _endpoint(host: str, port: int) -> str:

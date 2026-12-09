@@ -27,14 +27,13 @@ from typing import Any
 import pytest
 from pydantic import AnyHttpUrl, SecretStr, ValidationError
 
-from powercontext.builtin.artifacts.memory import MemoryEntryInput
+from powercontext.builtin.artifacts.atomic_memory import AtomicMemoryContent
+from powercontext.builtin.inference.privacy import InferenceProtectionConfig
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
 from powercontext.builtin.runtime import (
     BuiltinConfig,
     InferenceConfig,
-    RememberMemoryRequest,
     RuntimeConfig,
-    SearchMemoryRequest,
     open_builtin_runtime,
 )
 from powercontext.builtin.scope import ScopeDraft
@@ -43,6 +42,8 @@ from powercontext.server.settings import ServerSettings
 
 class _RecordingModelServer(ThreadingHTTPServer):
     requests: list[dict[str, Any]]
+    required_api_key: str | None = None
+    required_authorization: str | None = None
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _ModelHandler)
@@ -61,6 +62,15 @@ class _ModelHandler(BaseHTTPRequestHandler):
             "headers": {name.lower(): value for name, value in self.headers.items()},
             "body": body,
         })
+        if self.server.required_api_key is not None and self.headers.get("x-api-key") != self.server.required_api_key:
+            self.send_error(401)
+            return
+        if (
+            self.server.required_authorization is not None
+            and self.headers.get("Authorization") != self.server.required_authorization
+        ):
+            self.send_error(401)
+            return
         if path == "/v1/embeddings":
             response = {
                 "object": "list",
@@ -199,19 +209,27 @@ def test_inference_settings_reject_invalid_http_field_names(header_name: str) ->
         )
 
 
-def test_anthropic_custom_endpoint_uses_standard_environment_api_key(
+@pytest.mark.parametrize("protection_mode", ["disabled", "shadow"])
+@pytest.mark.parametrize("credential_source", ["environment", "header"])
+def test_anthropic_custom_endpoint_preserves_api_key_authentication(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    credential_source: str,
+    protection_mode: str,
 ) -> None:
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-standard-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "environment-key")
+    api_key = "explicit-key" if credential_source == "header" else "environment-key"
 
     async def scenario() -> None:
         with _model_server() as (server, base_url):
+            server.required_api_key = api_key
             config = BuiltinConfig(
                 database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'runtime.db'}"),
                 inference=InferenceConfig(
                     generation_model="anthropic:tiny-generator",
                     generation_base_url=AnyHttpUrl(base_url.removesuffix("/v1")),
+                    generation_headers={"X-Api-Key": SecretStr(api_key)} if credential_source == "header" else {},
+                    protection=InferenceProtectionConfig.model_validate({"mode": protection_mode}),
                 ),
             )
 
@@ -221,7 +239,124 @@ def test_anthropic_custom_endpoint_uses_standard_environment_api_key(
             assert readiness.checks["inference.generation"] == "ready"
             assert server.requests
             assert server.requests[0]["path"] == "/v1/messages"
-            assert server.requests[0]["headers"]["x-api-key"] == "anthropic-standard-key"
+            assert server.requests[0]["headers"]["x-api-key"] == api_key
+            assert "authorization" not in server.requests[0]["headers"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    ["Bearer gateway-token", "Basic Z2F0ZXdheTpnd2F5LXRva2Vu"],
+)
+@pytest.mark.parametrize("protection_mode", ["disabled", "shadow"])
+def test_anthropic_custom_endpoint_with_authorization_header_omits_api_key_header(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authorization: str,
+    protection_mode: str,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    async def scenario() -> None:
+        with _model_server() as (server, base_url):
+            server.required_authorization = authorization
+            config = BuiltinConfig(
+                database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'runtime.db'}"),
+                inference=InferenceConfig(
+                    generation_model="anthropic:tiny-generator",
+                    generation_base_url=AnyHttpUrl(base_url.removesuffix("/v1")),
+                    generation_headers={
+                        "Authorization": SecretStr(authorization),
+                        "hll-appid": SecretStr("ios-lma-svc"),
+                    },
+                    protection=InferenceProtectionConfig.model_validate({"mode": protection_mode}),
+                ),
+            )
+
+            async with open_builtin_runtime(config) as runtime:
+                readiness = await runtime.readiness()
+
+            assert readiness.checks["inference.generation"] == "ready"
+            assert server.requests
+            request = server.requests[0]
+            assert request["path"] == "/v1/messages"
+            assert "x-api-key" not in request["headers"]
+            assert request["headers"]["authorization"] == authorization
+            assert request["headers"]["hll-appid"] == "ios-lma-svc"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("protection_mode", ["disabled", "shadow"])
+@pytest.mark.parametrize("credential_source", ["environment", "header"])
+def test_anthropic_custom_endpoint_preserves_gateway_and_upstream_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    protection_mode: str,
+    credential_source: str,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-standard-key")
+    api_key = "explicit-key" if credential_source == "header" else "anthropic-standard-key"
+    headers = {"Authorization": SecretStr("Bearer gateway-token")}
+    if credential_source == "header":
+        headers["x-api-key"] = SecretStr(api_key)
+
+    async def scenario() -> None:
+        with _model_server() as (server, base_url):
+            server.required_api_key = api_key
+            server.required_authorization = "Bearer gateway-token"
+            config = BuiltinConfig(
+                database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'runtime.db'}"),
+                inference=InferenceConfig(
+                    generation_model="anthropic:tiny-generator",
+                    generation_base_url=AnyHttpUrl(base_url.removesuffix("/v1")),
+                    generation_headers=headers,
+                    protection=InferenceProtectionConfig.model_validate({"mode": protection_mode}),
+                ),
+            )
+
+            async with open_builtin_runtime(config) as runtime:
+                readiness = await runtime.readiness()
+
+            assert readiness.checks["inference.generation"] == "ready"
+            assert server.requests
+            request = server.requests[0]
+            assert request["path"] == "/v1/messages"
+            assert request["headers"]["authorization"] == "Bearer gateway-token"
+            assert request["headers"]["x-api-key"] == api_key
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("protection_mode", ["disabled", "shadow"])
+def test_anthropic_environment_endpoint_preserves_api_key_authentication(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    protection_mode: str,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-standard-key")
+
+    async def scenario() -> None:
+        with _model_server() as (server, base_url):
+            monkeypatch.setenv("ANTHROPIC_BASE_URL", base_url.removesuffix("/v1"))
+            server.required_api_key = "anthropic-standard-key"
+            config = BuiltinConfig(
+                database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'runtime.db'}"),
+                inference=InferenceConfig(
+                    generation_model="anthropic:tiny-generator",
+                    protection=InferenceProtectionConfig.model_validate({"mode": protection_mode}),
+                ),
+            )
+
+            async with open_builtin_runtime(config) as runtime:
+                readiness = await runtime.readiness()
+
+            assert readiness.checks["inference.generation"] == "ready"
+            assert server.requests
+            request = server.requests[0]
+            assert request["headers"]["x-api-key"] == "anthropic-standard-key"
+            assert "authorization" not in request["headers"]
 
     asyncio.run(scenario())
 
@@ -268,16 +403,13 @@ def test_generation_embedding_and_llm_rerank_models_receive_their_own_settings(
                         idempotency_key="custom-inference",
                     )
                 )
-                memory = runtime.memory.for_scope(scope.scope_id)
-                await memory.remember(
-                    RememberMemoryRequest(
-                        entries=(
-                            MemoryEntryInput(kind="fact", text="Deployment uses the blue environment."),
-                            MemoryEntryInput(kind="fact", text="Deployment rollback uses the green environment."),
-                        )
-                    )
-                )
-                search = await memory.search(SearchMemoryRequest(query="deployment environment", mode="fts", limit=1))
+                assert runtime.atomic_memory is not None
+                memory = runtime.atomic_memory.for_scope(scope.scope_id)
+                await memory.create((
+                    AtomicMemoryContent(kind="fact", text="Deployment uses the blue environment."),
+                    AtomicMemoryContent(kind="fact", text="Deployment rollback uses the green environment."),
+                ))
+                search = await memory.search("deployment environment", mode="text", limit=1)
                 # Check readiness after the real model clients have completed their first requests.
                 readiness = await runtime.readiness()
 
@@ -317,5 +449,43 @@ def test_generation_embedding_and_llm_rerank_models_receive_their_own_settings(
             assert "generation-secret" not in log_output
             assert "embedding-secret" not in log_output
             assert "rerank-secret" not in log_output
+
+    asyncio.run(scenario())
+
+
+def test_embedding_requests_omit_dimensions_when_sending_is_disabled(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        with _model_server() as (embedding_server, embedding_url):
+            config = BuiltinConfig(
+                database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'runtime.db'}"),
+                inference=InferenceConfig(
+                    embedding_model="openai:BAAI/bge-m3",
+                    embedding_base_url=AnyHttpUrl(embedding_url),
+                    embedding_model_settings={"dimensions": 99, "extra_body": {"route": "embedding"}},
+                    embedding_profile_id="bge-m3-3-unit",
+                    embedding_dimension=3,
+                    embedding_send_dimensions=False,
+                ),
+            )
+            async with open_builtin_runtime(config) as runtime:
+                assert runtime.scopes is not None
+                scope = await runtime.scopes.create(
+                    ScopeDraft(
+                        title="Fixed dimension",
+                        summary="Embedding requests omit dimensions",
+                        idempotency_key="omit-dimensions",
+                    )
+                )
+                assert runtime.atomic_memory is not None
+                await runtime.atomic_memory.for_scope(scope.scope_id).create((
+                    AtomicMemoryContent(kind="fact", text="bge-m3 stores 1024 values."),
+                ))
+
+        assert embedding_server.requests
+        for embedding_request in embedding_server.requests:
+            assert embedding_request["path"] == "/v1/embeddings"
+            assert embedding_request["body"]["model"] == "BAAI/bge-m3"
+            assert "dimensions" not in embedding_request["body"]
+            assert embedding_request["body"]["route"] == "embedding"
 
     asyncio.run(scenario())

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -47,14 +48,15 @@ from powercontext.cli.config_wizard_seekdb import (
     start_seekdb_install,
 )
 from powercontext.cli.config_wizard_ui import WizardUI, choose_language
-from powercontext.cli.env_file import EnvironmentFileError, parse_environment
 from powercontext.client.settings import normalize_server_url
+from powercontext.env_file import EnvironmentFileError, parse_environment
 from powercontext.paths import default_database_path, default_seekdb_path, sqlite_url
 
 SERVER = "POWERCONTEXT_SERVER_"
 RUNTIME = f"{SERVER}RUNTIME_"
 INFERENCE = f"{SERVER}INFERENCE_"
 CLIENT = "POWERCONTEXT_CLIENT_"
+SUGGESTED_SERVER_PORT = 17429
 FEATURES = (
     ("memory", "Automatic Memory extraction", "后台 Memory 提取"),
     ("topic-memory", "Automatic Topic Memory", "Topic Memory 自动整理"),
@@ -113,6 +115,7 @@ def run_wizard(output: Path, *, language: str | None = None, advanced: bool = Fa
     """Collect answers and write files only after explicit final confirmation."""
 
     from powercontext.cli.config import ConfigError
+    from powercontext.server.configuration import has_uds_configuration
 
     output = output.expanduser().absolute()
     state: Wizard | None = None
@@ -120,6 +123,12 @@ def run_wizard(output: Path, *, language: str | None = None, advanced: bool = Fa
         _check_output(output)
         content = output.read_text(encoding="utf-8") if output.exists() else ""
         original = parse_environment(content, source=str(output))
+        if has_uds_configuration(original) or has_uds_configuration(original, os.environ):
+            raise WizardInputError(  # noqa: TRY003
+                "The wizard supports TCP listeners; edit UDS configuration directly in the environment file "
+                "and clear process UDS overrides before using the wizard. "
+                "/ 向导目前仅支持 TCP 监听；UDS 配置请直接编辑环境文件，并在使用向导前清除进程中的 UDS 配置。"
+            )
         match = re.search(r"(?m)^# powercontext-wizard-language=(en|zh)\s*$", content)
         chosen = choose_language(language, None if match is None else match.group(1))
         ui = WizardUI(chosen)
@@ -199,6 +208,8 @@ def _storage(state: Wizard) -> None:
         _existing_server(state)
         return
     state.patch({f"{SERVER}DATABASE_KIND": kind})
+    if kind != "seekdb":
+        state.patch({f"{SERVER}DATABASE_DATABASE": None})
     if kind == "sqlite":
         previous = state.values.get(f"{SERVER}DATABASE_URL")
         default_path = str(default_database_path())
@@ -240,7 +251,21 @@ def _storage(state: Wizard) -> None:
             .expanduser()
             .absolute()
         )
-        state.patch({f"{SERVER}DATABASE_PATH": str(path), f"{SERVER}DATABASE_URL": None})
+        ui.say(
+            "The default database is powercontext. Existing seekdb users: enter test to retain old data.",
+            "默认数据库为 powercontext。已有 seekdb 用户：输入 test 以继续使用旧数据。",
+        )
+        database = ui.ask(
+            "Database name",
+            "数据库名称",
+            default=state.values.get(f"{SERVER}DATABASE_DATABASE", "powercontext"),
+            required=True,
+        )
+        state.patch({
+            f"{SERVER}DATABASE_PATH": str(path),
+            f"{SERVER}DATABASE_DATABASE": database,
+            f"{SERVER}DATABASE_URL": None,
+        })
         _prepare_seekdb_dependency(state)
     else:
         previous = state.values.get(f"{SERVER}DATABASE_URL", "")
@@ -434,18 +459,76 @@ def _server_url(ui: WizardUI, default: str) -> str:
             )
 
 
-def _stored_network_port(state: Wizard) -> tuple[int, bool]:
+def _stored_network_port(state: Wizard) -> int:
+    """Return a valid editable port default, warning when stored input is invalid."""
     try:
-        port = int(state.values.get(f"{SERVER}HTTP_PORT", "8000"))
+        port = int(state.values.get(f"{SERVER}HTTP_PORT", str(SUGGESTED_SERVER_PORT)))
     except ValueError:
         port = 0
     if 1 <= port <= 65535:
-        return port, False
+        return port
     state.ui.say(
-        "The existing Server port is invalid. Using 8000 as the editable default.",
-        "已有 Server 端口无效，将以 8000 作为可修改的默认值。",
+        f"The existing Server port is invalid. Using {SUGGESTED_SERVER_PORT} as the editable default.",
+        f"已有 Server 端口无效，将以 {SUGGESTED_SERVER_PORT} 作为可修改的默认值。",
     )
-    return 8000, True
+    return SUGGESTED_SERVER_PORT
+
+
+def _listener_port_available(host: str, port: int) -> bool:
+    """Probe local TCP bind availability; propagate errors other than address in use."""
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    for family, socket_type, protocol, _, address in addresses:
+        with socket.socket(family, socket_type, protocol) as listener:
+            try:
+                listener.bind(address)
+            except OSError as error:
+                if error.errno == errno.EADDRINUSE:
+                    return False
+                raise
+    return True
+
+
+def _listener_port(state: Wizard, host: str, default: int, *, behind_proxy: bool = False) -> int:
+    """Ask for a validated local port and let the user resolve listener conflicts."""
+    ui = state.ui
+    while True:
+        port = ui.integer(
+            "Server port behind the proxy" if behind_proxy else "Server port",
+            "反向代理后的 Server 端口" if behind_proxy else "Server 端口",
+            default=default,
+            maximum=65535,
+        )
+        try:
+            available = _listener_port_available(host, port)
+        except OSError:
+            state.note(
+                f"Could not verify local listener {host}:{port}; check bind permissions and availability before startup.",
+                f"无法验证本机监听地址 {host}:{port}；启动前请检查绑定权限及端口可用性。",
+            )
+            return port
+        if available:
+            return port
+        ui.say(
+            f"Server port {host}:{port} is already in use.",
+            f"Server 端口 {host}:{port} 已被占用。",
+        )
+        choice = ui.choose(
+            "How should this port conflict be handled?",
+            "如何处理端口冲突？",
+            [
+                ("change", "Choose another port", "换一个端口"),
+                ("keep", "Keep this port; stop the occupying process before startup", "继续使用；启动前停止占用进程"),
+            ],
+            default="change",
+        )
+        if choice == "keep":
+            state.note(
+                f"Before starting Server on {host}:{port}, stop or terminate the process occupying this port. "
+                "The wizard will not terminate it for you.",
+                f"在 {host}:{port} 启动 Server 前，必须先停止或终止占用该端口的进程；向导不会自动结束该进程。",
+            )
+            return port
+        default = port
 
 
 def _custom_access(state: Wizard, port: int) -> tuple[str, int, str]:
@@ -458,7 +541,7 @@ def _custom_access(state: Wizard, port: int) -> tuple[str, int, str]:
         default=default_host,
         required=True,
     )
-    port = state.ui.integer("Server port", "Server 端口", default=port, maximum=65535)
+    port = _listener_port(state, host, port)
     state.ui.say(
         "The built-in Server provides HTTP only. The client URL below must be the HTTPS address exposed by your "
         "existing proxy, gateway, or load balancer.",
@@ -479,7 +562,7 @@ def _reverse_proxy_access(state: Wizard, port: int) -> tuple[str, int, str]:
         "PowerContext will stay on loopback behind an HTTPS proxy such as Nginx or Caddy.",
         "PowerContext 将监听环回地址，并由 Nginx、Caddy 等 HTTPS 反向代理对外提供服务。",
     )
-    port = state.ui.integer("Server port behind the proxy", "反向代理后的 Server 端口", default=port, maximum=65535)
+    port = _listener_port(state, "127.0.0.1", port, behind_proxy=True)
     address = _server_url(state.ui, state.values.get(f"{SERVER}PUBLIC_URL", ""))
     state.patch({f"{SERVER}PUBLIC_URL": address})
     state.note(
@@ -516,15 +599,23 @@ def _network(state: Wizard) -> None:
     ui = state.ui
     ui.section("4. Dashboard and access", "4. Dashboard 与访问")
     dashboard = ui.confirm(
-        "Enable the browser Dashboard? This also enables authenticated access and creates or retains a Server token.",
-        "开启浏览器 Dashboard？这会同时启用访问认证，并生成或沿用 Server Token。",
-        default=state.values.get(f"{SERVER}DASHBOARD_ENABLED", "true") == "true",
+        "Enable the browser Dashboard?",
+        "开启浏览器 Dashboard？",
+        default=state.values.get(f"{SERVER}DASHBOARD_ENABLED", "false") == "true",
     )
-    port, invalid_port = _stored_network_port(state)
+    ui.say(
+        "Dashboard, HTTP API, and MCP share the same Server listener and port.",
+        "Dashboard、HTTP API 和 MCP 共用同一个 Server 监听地址和端口。",
+    )
+    state.note(
+        "If Server is already running, restart it with the saved configuration for changes to take effect.",
+        "如果 Server 已在运行，请使用保存后的配置重启服务，修改才会生效。",
+    )
+    port = _stored_network_port(state)
     state.forwarded_address = ""
     state.ssh_tunnel_command = ""
-    if state.scenario == "local" and (invalid_port or port != 8000):
-        port = ui.integer("Server port", "Server 端口", default=port, maximum=65535)
+    if state.scenario == "local":
+        port = _listener_port(state, "127.0.0.1", port)
     host = "127.0.0.1"
     address = f"http://127.0.0.1:{port}"
     if state.scenario != "local":
@@ -547,18 +638,20 @@ def _network(state: Wizard) -> None:
             default="custom",
         )
         if access == "ssh":
-            if invalid_port:
-                port = ui.integer("Server port", "Server 端口", default=port, maximum=65535)
-                address = f"http://127.0.0.1:{port}"
+            port = _listener_port(state, "127.0.0.1", port)
             host, port, address = _ssh_forwarding_access(state, port, dashboard)
         elif access == "https":
             host, port, address = _reverse_proxy_access(state, port)
         else:
             host, port, address = _custom_access(state, port)
     token = state.values.get(f"{SERVER}AUTH_TOKEN", "")
-    authenticated = (
-        dashboard or state.scenario != "local" or bool(token) or state.values.get(f"{SERVER}ACCESS_MODE") == "enforced"
-    )
+    authenticated = state.scenario != "local" or bool(token) or state.values.get(f"{SERVER}ACCESS_MODE") == "enforced"
+    if dashboard and not authenticated:
+        authenticated = ui.confirm(
+            "Require authentication for Dashboard, HTTP API, and MCP?",
+            "为 Dashboard、HTTP API 和 MCP 启用访问认证？",
+            default=False,
+        )
     if authenticated and not token:
         token = secrets.token_urlsafe(32)
         state.generated_auth_token = token
@@ -778,6 +871,12 @@ def _advanced(state: Wizard) -> None:
 def _agents(state: Wizard) -> None:
     ui = state.ui
     ui.section("7. Agent connection files", "7. Agent 连接文件")
+    if dedicated_steps := _dedicated_agent_steps(state):
+        ui.say(
+            'Choose "Finish Agent configuration" to complete Server configuration for an Agent listed below.',
+            "如需接入下列 Agent，请选择“结束 Agent 配置”，先完成 Server 配置。",
+        )
+        typer.echo("\n".join(dedicated_steps))
     if not state.client:
         port = state.values.get(f"{SERVER}HTTP_PORT", "8000")
         state.client[f"{CLIENT}SERVER_URL"] = state.values.get(f"{CLIENT}SERVER_URL", f"http://127.0.0.1:{port}")
@@ -1275,6 +1374,7 @@ def _next_steps(state: Wizard, output: Path, client_file: Path) -> str:
             "",
         ]
     lines += _agent_installation_steps(state)
+    lines += _dedicated_agent_steps(state)
     if "profile" in state.features:
         lines += _profile_policy_steps(state)
     lines += ["## " + ui.text("Checks and pending steps", "验收与待完成项"), ""]
@@ -1428,6 +1528,30 @@ def _profile_policy_script(address: str, scope_name: str, authorization_name: st
         """).splitlines()
 
 
+def _dedicated_agent_steps(state: Wizard) -> list[str]:
+    from powercontext.cli.installation import installers
+
+    hosts = [host for host in installers() if host not in AGENT_SPEC_BY_ID]
+    if not hosts:
+        return []
+    return [
+        state.ui.text(
+            "Additional supported Agents use dedicated setup. After finishing Server configuration, follow each "
+            "dedicated integration guide for authentication, Scope, and capture requirements. "
+            "This wizard does not generate their host settings:",
+            "以下受支持的 Agent 需单独接入。完成 Server 配置后，请按各自的专用接入指南设置认证、Scope 和采集。"
+            "本向导不会生成这些 Agent 的宿主配置：",
+        ),
+        "",
+        *[
+            f"- {host}: https://powercontext.oceanbase.io/{state.ui.language}/docs/integrations/{host}/ "
+            f"(`powercontext setup {host} --help`)"
+            for host in hosts
+        ],
+        "",
+    ]
+
+
 def _agent_installation_steps(state: Wizard) -> list[str]:
     if not state.agents:
         return []
@@ -1556,11 +1680,11 @@ def _codex_endpoint_steps(state: Wizard) -> list[str]:
     }
     return [
         state.ui.text(
-            "Codex: setup codex applies the following connection. On Windows it also configures the current user's "
-            "Codex authorization environment. If you change the connection manually, rerun setup codex, then restart "
-            "Codex.",
-            "Codex：setup codex 会应用下方连接；在 Windows 上还会配置当前用户的 Codex 鉴权环境。"
-            "如果手工修改连接，请重新运行 setup codex，然后重启 Codex。",
+            "Codex: setup codex applies the following connection and installs a credential helper so new sessions "
+            "can use saved authorization without exporting it. If you change the connection manually, rerun setup "
+            "codex, then restart Codex. Preserve the generated http_headers_helper when editing the installed file.",
+            "Codex：setup codex 会应用下方连接并安装凭据 helper，新会话无需重复导出授权变量。"
+            "如果手工修改连接，请重新运行 setup codex，然后重启 Codex；编辑已安装文件时保留生成的 http_headers_helper。",
         ),
         "",
         "```json",

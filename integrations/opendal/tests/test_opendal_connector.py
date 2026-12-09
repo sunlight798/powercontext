@@ -15,16 +15,28 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import json
+import sys
 from pathlib import Path
 
 import httpx
 import opendalfs
+import powercontext.sources as source_models
 import pytest
 from fastapi import FastAPI
-from powercontext.builtin.artifacts.memory import (
-    MemoryCandidateRequest,
-    MemoryEntryInput,
+from powercontext.builtin.artifacts.atomic_memory.extraction import (
+    AtomicMemoryCandidate,
+    AtomicMemoryExtractionInput,
+    AtomicMemoryExtractionOutput,
+    AtomicMemoryGenerationPipeline,
 )
+from powercontext.builtin.artifacts.atomic_memory.reconciliation import (
+    AtomicMemoryReconciliationContent,
+    AtomicMemoryReconciliationInput,
+    AtomicMemoryReconciliationOutput,
+)
+from powercontext.builtin.inference import GenerationResult, character_token_estimator
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
 from powercontext.client import (
     PowerContextClient,
@@ -32,11 +44,11 @@ from powercontext.client import (
     ServerResponseError,
 )
 from powercontext.http import (
+    ArtifactRevision,
     CommitConnectorCheckpointRequest,
     CreateScopeRequest,
     FlushMemoryRequest,
     ListMemoryEntriesRequest,
-    ListMemoryEntriesResponse,
     RegisterSourceDefinitionRequest,
     SubmitSourceObservationRequest,
 )
@@ -52,13 +64,11 @@ from powercontext.http import (
 from powercontext.server.factory import create_server_app
 from powercontext.server.settings import McpConfig, ServerSettings
 from powercontext.sources import (
-    TEXT_EVIDENCE_PROJECTION_KEY,
     ConnectorBinding,
     ConnectorRunResult,
     ConnectorRunStatus,
     ConnectorSubmissionStatus,
     SourceDefinitionRegistry,
-    SourceObservation,
     TextEvidence,
     manifest_for_definition,
     project_source_for_transport,
@@ -92,15 +102,38 @@ class MemoryFileSystem:
         return self.files[path]
 
 
-class TextEvidenceCandidatePipeline:
-    async def extract(self, request: MemoryCandidateRequest, /) -> tuple[MemoryEntryInput, ...]:
-        entries: list[MemoryEntryInput] = []
-        for source in request.sources:
-            if not isinstance(source, SourceObservation):
-                continue
-            evidence = TextEvidence.model_validate(source.projection(TEXT_EVIDENCE_PROJECTION_KEY))
-            entries.append(MemoryEntryInput(kind="document", text=evidence.content, sources=(source,)))
-        return tuple(entries)
+class TextEvidenceExtractor:
+    async def generate(self, request: AtomicMemoryExtractionInput, /) -> GenerationResult[AtomicMemoryExtractionOutput]:
+        return GenerationResult(
+            output=AtomicMemoryExtractionOutput(
+                candidates=tuple(
+                    AtomicMemoryCandidate(
+                        description="Retained remote source fact",
+                        kind="decision",
+                        text=TextEvidence.model_validate(evidence.content).content,
+                        evidence_ids=(evidence.evidence_id,),
+                    )
+                    for evidence in request.evidence
+                )
+            )
+        )
+
+
+class IndependentMemoryReconciler:
+    async def generate(
+        self, request: AtomicMemoryReconciliationInput, /
+    ) -> GenerationResult[AtomicMemoryReconciliationOutput]:
+        return GenerationResult(
+            output=AtomicMemoryReconciliationOutput(
+                action="create",
+                compared_ids=tuple(item.item_id for item in request.related),
+                content=AtomicMemoryReconciliationContent(
+                    kind=request.proposal.kind, text=request.proposal.text, description="Retained remote source fact"
+                ),
+                evidence_ids=request.proposal.evidence_ids,
+                reason="Preserve each independent file snapshot with its exact Source evidence.",
+            )
+        )
 
 
 def _binding(scope_id: str = "project-a") -> ConnectorBinding:
@@ -118,7 +151,13 @@ def _app(database: Path, *, memory: bool = False) -> FastAPI:
             database=SQLiteConfig(url=f"sqlite+aiosqlite:///{database}"),
             mcp=McpConfig(enabled=False),
         ),
-        candidate_pipeline=TextEvidenceCandidatePipeline() if memory else None,
+        candidate_pipeline=AtomicMemoryGenerationPipeline(
+            extractor=TextEvidenceExtractor(),
+            reconciler=IndependentMemoryReconciler(),
+            estimator=character_token_estimator(),
+        )
+        if memory
+        else None,
     )
 
 
@@ -127,7 +166,7 @@ async def _run(
     connector: OpenDALTextFileConnector,
     *,
     flush_memory: bool = False,
-) -> tuple[ConnectorRunResult, ListMemoryEntriesResponse | None]:
+) -> tuple[ConnectorRunResult, list[ArtifactRevision] | None]:
     async with (
         app.router.lifespan_context(app),
         httpx.AsyncClient(
@@ -151,7 +190,19 @@ async def _run(
         memory = None
         if flush_memory:
             await client.flush_memory(FlushMemoryRequest(scope_id=scope.scope_id))
-            memory = await client.list_memory_entries(ListMemoryEntriesRequest(scope_id=scope.scope_id))
+            listed = await client.list_memory_entries(ListMemoryEntriesRequest(scope_id=scope.scope_id))
+            memory = [
+                await client.get_artifact_revision(
+                    scope.scope_id,
+                    entry.artifact.family,
+                    entry.artifact.artifact_id,
+                    entry.artifact.revision,
+                )
+                for entry in listed.entries
+            ]
+            assert [(item.kind, item.text, item.state) for item in listed.entries] == [
+                (item.content["kind"], item.content["text"], "active") for item in memory
+            ]
         return result, memory
 
 
@@ -236,6 +287,36 @@ def test_text_file_definition_declares_its_executable_contract() -> None:
     assert len(definition.projections) == 1
 
 
+def test_worker_preserves_manifest_when_runtime_only_exports_legacy_text_evidence(monkeypatch) -> None:
+    """Simulate the pre-locator export surface; real installation checks are separate."""
+
+    legacy_model = source_models.TextEvidenceV1
+    monkeypatch.setattr(source_models, "TextEvidence", legacy_model)
+    monkeypatch.delattr(source_models, "TextEvidenceV1")
+    source_path = Path(__file__).parents[1] / "src/powercontext_connector_opendal/source.py"
+    spec = importlib.util.spec_from_file_location("opendal_legacy_runtime_source", source_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+
+    definition = module.TEXT_FILE_SNAPSHOT_SOURCE_DEFINITION
+    expected = json.loads((Path(__file__).parent / "fixtures/text_file_manifest_before_locators.json").read_text())
+    assert manifest_for_definition(definition).model_dump(mode="json", by_alias=True) == expected
+
+    async def scenario():
+        registry = SourceDefinitionRegistry((definition,))
+        source = await registry.resolve(
+            module.TextFileSnapshotCapture(namespace="workspace", path="decision.md", content="保留旧版本兼容。")
+        )
+        observation = project_source_for_transport(registry, source)
+        (projection,) = observation.projections
+        assert projection.value["content"] == "保留旧版本兼容。"
+        assert "locator" not in projection.value
+
+    asyncio.run(scenario())
+
+
 def test_remote_opendal_worker_completes_the_source_to_memory_loop(tmp_path: Path) -> None:
     async def scenario() -> None:
         filesystem = MemoryFileSystem()
@@ -246,8 +327,59 @@ def test_remote_opendal_worker_completes_the_source_to_memory_loop(tmp_path: Pat
 
         assert result.status is ConnectorRunStatus.COMPLETE
         assert memory is not None
-        assert [entry.text for entry in memory.entries] == ["Use exact snapshot references."]
-        assert memory.entries[0].source_refs[0].name == "text-file-snapshot"
+        assert [item.content["text"] for item in memory] == ["Use exact snapshot references."]
+        assert memory[0].family == "atomic-memory"
+        assert memory[0].revision == 1
+        assert memory[0].content["schema"] == "powercontext.atomic-memory.v1"
+        accepted_ref = result.items[0].source_ref
+        assert accepted_ref is not None
+        assert [item.model_dump() for item in memory[0].sources] == [
+            accepted_ref.model_dump() | {"locator": {"kind": "sequence", "sequence": 1}}
+        ]
+        assert accepted_ref.source_type == "text-file-snapshot"
+
+    asyncio.run(scenario())
+
+
+def test_remote_opendal_worker_reuses_registered_pre_locator_definition(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        database = tmp_path / "powercontext.db"
+        app = _app(database)
+        historical = HttpSourceDefinitionManifest.model_validate_json(
+            (Path(__file__).parent / "fixtures/text_file_manifest_before_locators.json").read_text()
+        )
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as transport,
+        ):
+            client = PowerContextClient("http://testserver", http_client=transport, trust_transport_security=True)
+            assert (
+                await client.register_source_definition(RegisterSourceDefinitionRequest(manifest=historical))
+                == historical
+            )
+
+        filesystem = MemoryFileSystem()
+        filesystem.pipe_file("decision.md", "保留历史文件定义。".encode())
+        connector = OpenDALTextFileConnector(filesystem, source_namespace="workspace-a")
+        result, memory = await _run(_app(database, memory=True), connector, flush_memory=True)
+
+        assert result.status is ConnectorRunStatus.COMPLETE
+        assert result.items[0].status is ConnectorSubmissionStatus.ACCEPTED
+        assert memory is not None
+        assert [item.content["text"] for item in memory] == ["保留历史文件定义。"]
+        accepted_ref = result.items[0].source_ref
+        assert accepted_ref is not None
+        assert memory[0].sources[0].model_dump() == (
+            accepted_ref.model_dump() | {"locator": {"kind": "sequence", "sequence": 1}}
+        )
+        assert manifest_for_definition(TEXT_FILE_SNAPSHOT_SOURCE_DEFINITION).model_dump(mode="json", by_alias=True) == (
+            historical.model_dump(mode="json", by_alias=True)
+        )
+
+        unchanged, _ = await _run(_app(database), connector)
+        assert unchanged.status is ConnectorRunStatus.COMPLETE
+        assert unchanged.previous_checkpoint == result.committed_checkpoint
+        assert unchanged.items == ()
 
     asyncio.run(scenario())
 

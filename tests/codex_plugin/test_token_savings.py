@@ -285,6 +285,55 @@ def test_malformed_stats_response_reports_invalid_response(
     ]
 
 
+@pytest.mark.parametrize("framing", ["chunked", "content-length"])
+@pytest.mark.parametrize("status", [pytest.param(503, id="error-body"), pytest.param(200, id="success-body")])
+def test_truncated_stats_response_reports_server_unavailable(
+    token_savings_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    framing: str,
+) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            if self.path == "/v1/scope-bindings/resolve":
+                body = json.dumps({"scope_id": "project:test"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            # Close the connection inside the body, before the length its framing announced.
+            body = b'{"error":{"code":'
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            if framing == "chunked":
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"%x\r\n" % (len(body) + 32) + body)
+            else:
+                self.send_header("Content-Length", str(len(body) + 32))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    with _serve(Handler) as server_url:
+        output = _run_main(token_savings_module, monkeypatch, _settings(token_savings_module, server_url))
+
+    assert _diagnostics(output) == [
+        {
+            "component": "powercontext.codex.token_savings",
+            "event": "status",
+            "outcome": "server_unavailable",
+            "recovery": "powercontext doctor",
+        }
+    ]
+
+
 def test_diagnostics_are_throttled_across_hook_invocations(
     token_savings_module: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
@@ -580,31 +629,35 @@ def test_slow_scope_response_respects_the_absolute_budget(
 
 
 @pytest.mark.parametrize(
-    ("status", "outcome"),
+    ("status", "body", "outcome", "http_status", "error_code"),
     [
-        (401, "authentication_failed"),
-        (404, "version_mismatch"),
-        (500, "invalid_response"),
-        (503, "server_unavailable"),
+        (401, {"error": {"code": "failure"}}, "authentication_failed", None, None),
+        (404, {"detail": "Not Found"}, "version_mismatch", 404, None),
+        (404, {"error": {"code": "scope_not_found"}}, "invalid_response", 404, "scope_not_found"),
+        (500, {"error": {"code": "failure"}}, "invalid_response", 500, "failure"),
+        (503, {"error": {"code": "failure"}}, "server_unavailable", 503, None),
     ],
 )
 def test_scope_binding_failures_are_classified(
     token_savings_module: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     status: int,
+    body: dict[str, object],
     outcome: str,
+    http_status: int | None,
+    error_code: str | None,
 ) -> None:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             self.rfile.read(length)
             assert self.path == "/v1/scope-bindings/resolve"
-            body = json.dumps({"error": {"code": "failure"}}).encode()
+            encoded = json.dumps(body).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(encoded)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(encoded)
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             pass
@@ -614,10 +667,13 @@ def test_scope_binding_failures_are_classified(
 
     events = _diagnostics(output)
     assert [event["outcome"] for event in events] == [outcome]
+    assert events[0].get("http_status") == http_status
+    assert events[0].get("error_code") == error_code
 
 
 def test_scope_response_body_respects_the_per_request_timeout(
     scope_module: ModuleType,
+    scope_binding_client: ModuleType,
     tmp_path: Path,
 ) -> None:
     class SlowBodyHandler(BaseHTTPRequestHandler):
@@ -639,10 +695,11 @@ def test_scope_response_body_respects_the_per_request_timeout(
             pass
 
     with _serve(SlowBodyHandler) as server_url:
-        settings = _settings(scope_module, server_url, request_timeout_seconds=0.3)
+        settings = _settings(scope_module, server_url, request_timeout_seconds=0.3).scope_binding_settings()
         started = time.monotonic()
-        with pytest.raises(scope_module.ScopeBindingUnavailableError):
-            scope_module.resolve_scope_id(
+        with pytest.raises(scope_binding_client.ScopeBindingUnavailableError):
+            scope_binding_client.resolve_scope_id(
+                scope_module.CODEX,
                 str(tmp_path),
                 session_id=None,
                 settings=settings,
@@ -656,10 +713,11 @@ def test_scope_response_body_respects_the_per_request_timeout(
 def test_stop_budget_stays_below_the_host_deadline(token_savings_module: ModuleType) -> None:
     configuration = json.loads((PLUGIN_ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))
     host_timeout = configuration["hooks"]["Stop"][0]["hooks"][0]["timeout"]
+    bounded = token_savings_module.host_bounded_http_budget
 
-    assert token_savings_module.stop_http_budget(float(host_timeout)) == host_timeout - 2.0
-    assert token_savings_module.stop_http_budget(4.0) < host_timeout
-    assert token_savings_module.stop_http_budget(0.2) == 0.2
+    assert bounded(float(host_timeout)) == host_timeout - 2.0
+    assert bounded(4.0) < host_timeout
+    assert bounded(0.2) == 0.2
 
 
 def test_stop_process_exits_within_the_host_deadline_against_a_slow_server(tmp_path: Path) -> None:
@@ -717,7 +775,7 @@ def test_stop_process_exits_within_the_host_deadline_against_a_slow_server(tmp_p
                 "import sys",
                 "from pathlib import Path",
                 f"root = Path({str(PLUGIN_ROOT)!r})",
-                "sys.path[:0] = [str(root), str(root / 'scripts')]",
+                "sys.path.insert(0, str(root))",
                 "import settings",
                 f"settings._MCP_CONFIGURATION_PATH = Path({str(config)!r})",
                 "from hooks.token_savings import main",
@@ -740,3 +798,58 @@ def test_stop_process_exits_within_the_host_deadline_against_a_slow_server(tmp_p
     assert completed.returncode == 0
     events = _diagnostics(io.StringIO(completed.stdout))
     assert [event["outcome"] for event in events] == ["server_unavailable"]
+
+
+def _without_estimate() -> dict[str, object]:
+    """A valid window where estimation is disabled: no comparable preparations."""
+
+    return {
+        "recall": {
+            "estimator": None,
+            "totals": {
+                "preparations": 0,
+                "ready_preparations": 0,
+                "comparable_preparations": 0,
+                "baseline_tokens": 0,
+                "recalled_tokens": 0,
+                "token_reduction": 0,
+            },
+        }
+    }
+
+
+def test_a_window_without_estimates_reads_as_unavailable_not_zero(token_savings_module: ModuleType) -> None:
+    assert token_savings_module.format_message(_without_estimate(), _without_estimate()) == (
+        "PowerContext · no data today · no data in 30d"
+    )
+    # A window that measured comparable preparations still reports a genuine zero.
+    assert token_savings_module.format_message(_stats(0), _stats(0)) == (
+        "PowerContext · saved 0 today · saved 0 in 30d"
+    )
+
+
+def test_stop_keeps_a_response_without_estimates_online(
+    token_savings_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _serve(_stats_handler(_without_estimate())) as server_url:
+        output = _run_main(token_savings_module, monkeypatch, _settings(token_savings_module, server_url))
+
+    assert json.loads(output.getvalue()) == {
+        "continue": True,
+        "systemMessage": "PowerContext · no data today · no data in 30d",
+    }
+
+
+def test_the_reduction_helpers_return_an_int_or_none_not_the_totals(token_savings_module: ModuleType) -> None:
+    """A well-formed window yields numbers, never the validated totals mapping.
+
+    The display helper resolves a missing estimate to ``None`` (unavailable), while
+    the validity helper still reads the well-formed zero so the integration stays
+    online.
+    """
+
+    assert token_savings_module.token_reduction(_without_estimate()) == 0
+    assert token_savings_module.measured_reduction(_without_estimate()) is None
+    assert token_savings_module.token_reduction(_stats(0)) == 0
+    assert token_savings_module.measured_reduction(_stats(0)) == 0

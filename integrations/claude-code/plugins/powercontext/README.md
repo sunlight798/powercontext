@@ -16,14 +16,29 @@ Automatic recall and prompt capture run on `UserPromptSubmit`. The plugin never
 reads the Claude Code transcript or captures Claude's final response in v1.
 Prompt Sources are evidence and are never marked as `task-outcome` by the hook.
 
+An opt-in `SessionStart` hook can inject one bounded curated package before the
+first prompt on startup, resume, clear, compact, or fork. Enable it with
+`POWERCONTEXT_CLAUDE_BOOTSTRAP_CONTEXT=true`. Only active Atomic Memory
+Artifacts tagged `bootstrap-context` and one explicitly selected exact committed Handoff are
+eligible. `POWERCONTEXT_CLAUDE_BOOTSTRAP_MAX_BYTES` controls the 512–8192-byte
+budget, and `POWERCONTEXT_CLAUDE_BOOTSTRAP_HANDOFF` supplies the Handoff JSON
+identity. The plugin persists only a content-free delivery receipt. The first
+ordinary recall suppresses fully delivered exact Atomic Memory revisions while
+leaving Artifacts truncated during bootstrap eligible.
+Invalid configuration or another failure before a new package is established
+clears any stale saved receipt and injects nothing.
+
 Scope is resolved by the Server from an explicit override, the current session
 or workspace binding, and finally the Server default. Bindings let multiple
 agents share the same Scope without deriving identities locally.
 
-The plugin defaults to `http://127.0.0.1:8000`. Its Hook and MCP transport share
-`POWERCONTEXT_CLAUDE_AUTHORIZATION` when optional bearer authentication is
-enabled. Prompt capture can be disabled through the plugin's `capture_prompts`
-option or by setting `POWERCONTEXT_CLAUDE_CAPTURE_PROMPTS=false`.
+The plugin defaults to `http://127.0.0.1:8000`. When optional bearer
+authentication is enabled, its Hook and its MCP `headersHelper`
+(`scripts/mcp_headers.py`) share the credential that setup saves for the
+configured Server. `POWERCONTEXT_CLAUDE_AUTHORIZATION` overrides it for the
+Hook and reaches MCP only when nothing is saved; rerun setup to rotate it.
+Prompt capture can be disabled through the plugin's `capture_prompts` option
+or by setting `POWERCONTEXT_CLAUDE_CAPTURE_PROMPTS=false`.
 
 HTTPS and loopback HTTP work by default. To persist an explicit non-loopback
 HTTP endpoint for this host:

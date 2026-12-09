@@ -17,12 +17,12 @@ from __future__ import annotations
 import asyncio
 from contextlib import AsyncExitStack
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 from pydantic_ai import Embedder
 
-from powercontext.builtin.artifacts.memory import EmbeddingProfile, MemoryEntryInput
+from powercontext.builtin.artifacts.memory import EmbeddingProfile
 from powercontext.builtin.artifacts.topic_memory import (
     TopicMemoryCapabilityError,
     TopicMemoryContent,
@@ -30,7 +30,9 @@ from powercontext.builtin.artifacts.topic_memory import (
     prepare_topic_memory_projection,
 )
 from powercontext.builtin.inference import EmbeddingResult
+from powercontext.builtin.persistence.atomic_memory_index import AtomicMemoryIndexError
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
+from powercontext.builtin.records import ArtifactWrite
 from powercontext.builtin.runtime import BuiltinConfig, open_builtin_contexts
 from powercontext.builtin.runtime.composition import _embedding_models
 from powercontext.builtin.runtime.config import InferenceConfig
@@ -44,9 +46,18 @@ class _SpyEmbedder(Embedder):
         type(self).settings_seen.append(settings)
 
 
+def _patch_embedder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace Embedder only for one test, including the adapter's already-bound name."""
+
+    import powercontext.builtin.inference.pydantic_ai as adapter
+
+    monkeypatch.setattr("pydantic_ai.Embedder", _SpyEmbedder)
+    monkeypatch.setattr(adapter, "Embedder", _SpyEmbedder)
+
+
 def test_embedding_models_send_the_configured_dimension_to_the_provider(monkeypatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setattr("pydantic_ai.Embedder", _SpyEmbedder)
+    _patch_embedder(monkeypatch)
     _SpyEmbedder.settings_seen = []
 
     async def scenario() -> None:
@@ -61,6 +72,31 @@ def test_embedding_models_send_the_configured_dimension_to_the_provider(monkeypa
         assert operational is not None
         assert readiness is not None
         expected_settings = {"dimensions": 1536, "extra_body": {"route": "embedding"}}
+        assert _SpyEmbedder.settings_seen == [expected_settings, expected_settings]
+        assert operational.profile.dimension == 1536
+
+    asyncio.run(scenario())
+
+
+def test_embedding_models_omit_dimensions_when_sending_is_disabled(monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    _patch_embedder(monkeypatch)
+    _SpyEmbedder.settings_seen = []
+
+    async def scenario() -> None:
+        config = InferenceConfig(
+            embedding_model="openai:BAAI/bge-m3",
+            embedding_model_settings={"dimensions": 512, "extra_body": {"route": "embedding"}},
+            embedding_profile_id="bge-m3-1024-unit",
+            embedding_dimension=1024,
+            embedding_send_dimensions=False,
+        )
+        async with AsyncExitStack() as resources:
+            operational, readiness = await _embedding_models(config, resources, None)
+        assert operational is not None
+        assert readiness is not None
+        assert operational.profile.dimension == 1024
+        expected_settings = {"extra_body": {"route": "embedding"}}
         assert _SpyEmbedder.settings_seen == [expected_settings, expected_settings]
 
     asyncio.run(scenario())
@@ -77,7 +113,9 @@ def test_embedding_models_without_configuration_return_no_models() -> None:
 
 
 @pytest.mark.parametrize("existing_memory", [False, True])
-def test_empty_topic_database_allows_embedding_configuration_changes(tmp_path: Path, existing_memory: bool) -> None:
+def test_embedding_configuration_changes_respect_each_family_projection_lifecycle(
+    tmp_path: Path, existing_memory: bool
+) -> None:
     class Embedding:
         def __init__(self, profile_id: str) -> None:
             self.profile = EmbeddingProfile(
@@ -92,24 +130,27 @@ def test_empty_topic_database_allows_embedding_configuration_changes(tmp_path: P
         memory = None
         async with open_builtin_contexts(config) as contexts:
             if existing_memory:
-                context = await contexts.get("project")
-                memory = await context.artifacts.memory.remember(
-                    memory=None,
-                    entries=(MemoryEntryInput(kind="decision", text="Preserve ordinary Memory."),),
-                    mode="append",
+                memory = await contexts.records.create_artifact(
+                    "project",
+                    "atomic-memory",
+                    ArtifactWrite(content={"kind": "decision", "text": "Preserve ordinary Memory."}),
                 )
 
-        # Reopening an unused Topic store must not lock out ordinary Memory
-        # embeddings, disabling embeddings, or changing a compatible profile.
+        # An empty Topic store imposes no profile lock. Existing Atomic rows
+        # without vectors require offline rebuilding before enabling embeddings.
         for embedding in (Embedding("first"), Embedding("second"), None, Embedding("third")):
+            if existing_memory and embedding is not None:
+                with pytest.raises(AtomicMemoryIndexError, match="rebuild-projection"):
+                    async with open_builtin_contexts(config, embedding_model=embedding):
+                        pass
+                continue
             async with open_builtin_contexts(config, embedding_model=embedding) as contexts:
-                assert contexts.index.capabilities.vector is (embedding is not None)
-                assert contexts.topic_memory_index.capabilities.vector is (embedding is not None)
                 if existing_memory:
                     assert memory is not None
-                    context = await contexts.get("project")
-                    result = await context.artifacts.memory.search("ordinary", memories=(memory,), mode="fts")
+                    result = await contexts.atomic_memory.for_scope("project").search("ordinary", mode="text")
                     assert [hit.text for hit in result.hits] == ["Preserve ordinary Memory."]
+                    assert result.hits[0].hit.artifact_ref.artifact_id == memory.artifact_id
+                    assert result.hits[0].hit.artifact_ref.revision == memory.revision
 
     asyncio.run(scenario())
 
@@ -186,3 +227,62 @@ def test_stale_topic_runtime_rejects_reads_after_empty_store_reconfiguration(tmp
             ]
 
     asyncio.run(scenario())
+
+
+def test_embedding_models_use_minimax_adapter_for_minimax_host(monkeypatch) -> None:
+    import json
+
+    import httpx2
+    from pydantic import AnyHttpUrl, SecretStr
+
+    from powercontext.builtin.inference.minimax import MiniMaxEmbeddingModel
+
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={
+                "vectors": [[0.1] * 1536],
+                "total_tokens": 1,
+                "base_resp": {"status_code": 0, "status_msg": "success"},
+            },
+        )
+
+    original_async_client = httpx2.AsyncClient
+
+    def make_client(*args, **kwargs) -> httpx2.AsyncClient:
+        return original_async_client(transport=httpx2.MockTransport(handler))
+
+    # MiniMaxEmbeddingModel builds its own httpx2.AsyncClient; route it to the mock.
+    monkeypatch.setattr(httpx2, "AsyncClient", make_client)
+
+    async def scenario() -> None:
+        config = InferenceConfig(
+            embedding_model="openai:embo-01",
+            embedding_base_url=AnyHttpUrl("https://api.minimaxi.com/v1"),
+            embedding_headers={"Authorization": SecretStr("Bearer test")},
+            embedding_profile_id="mm-1536-v1",
+            embedding_dimension=1536,
+        )
+        async with AsyncExitStack() as resources:
+            operational, _readiness = await _embedding_models(config, resources, None)
+            assert operational is not None
+            assert isinstance(operational, MiniMaxEmbeddingModel)
+            # The embedding adapter owns an httpx2 client registered with the runtime
+            # stack, so it must be exercised before the stack closes it.
+            result = await operational.embed(("hello",))
+            assert len(result.vectors) == 1
+            assert len(result.vectors[0]) == 1536
+            query_result = await operational.embed_query(("hello",))
+            assert len(query_result.vectors) == 1
+            assert len(query_result.vectors[0]) == 1536
+
+    asyncio.run(scenario())
+    assert captured[0]["texts"] == ["hello"]
+    assert captured[0]["type"] == "db"
+    assert captured[0]["model"] == "embo-01"
+    assert captured[1]["texts"] == ["hello"]
+    assert captured[1]["type"] == "query"
+    assert captured[1]["model"] == "embo-01"

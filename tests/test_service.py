@@ -161,6 +161,7 @@ class FakeAdapter:
         self.fail_disable = False
         self.fail_remove = False
         self.fail_reload = False
+        self.suspended = False
 
     def support(self) -> tuple[SupportState, str]:
         return SupportState.SUPPORTED, "fake manager available"
@@ -221,6 +222,18 @@ class FakeAdapter:
         self.events.append("disable")
         if self.fail_disable:
             raise ServiceError("disable failed")  # noqa: TRY003
+
+    def suspend(self, marker: Path) -> None:
+        self.events.append("suspend")
+        self.suspended = True
+
+    def resume(self) -> None:
+        self.events.append("resume")
+        self.suspended = False
+
+    def update_suspended(self) -> None:
+        self.events.append("update_suspended")
+        self.loaded_definition = self.definition
 
     def remove(self) -> None:
         self.events.append("remove")
@@ -370,6 +383,112 @@ def test_service_controller_installs_and_starts_one_native_registration(tmp_path
     assert adapter.definition is not None
     assert adapter.definition.endpoint == "http://127.0.0.1:8000"
     assert adapter.events == ["write", "reload", "enable", "start:True"]
+
+
+def test_service_controller_allows_slow_native_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = FakeAdapter(tmp_path)
+    clock = 0.0
+
+    def monotonic() -> float:
+        return clock
+
+    def sleep(delay: float) -> None:
+        nonlocal clock
+        clock += delay
+
+    def probe(endpoint: str) -> ProbeResult:
+        if clock >= 45.0:
+            return ProbeResult(ProbeState.LIVE, f"{endpoint} status=ok")
+        return ProbeResult(ProbeState.UNREACHABLE, f"cannot reach {endpoint}")
+
+    monkeypatch.setattr("powercontext.service.controller.time.monotonic", monotonic)
+
+    status = ServiceController(adapter, probe=probe, sleep=sleep).install()
+
+    assert status.ok
+    assert clock >= 45.0
+
+
+def test_service_controller_keeps_waiting_while_the_native_job_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = FakeAdapter(tmp_path)
+    clock = 0.0
+
+    def monotonic() -> float:
+        return clock
+
+    def sleep(delay: float) -> None:
+        nonlocal clock
+        clock += delay
+
+    def probe(endpoint: str) -> ProbeResult:
+        # A first start with a cold bytecode cache: the port opens well after the
+        # wall-clock budget, but the native job never stopped making progress.
+        if clock >= 90.0:
+            return ProbeResult(ProbeState.LIVE, f"{endpoint} status=ok")
+        return ProbeResult(ProbeState.UNREACHABLE, f"cannot reach {endpoint}")
+
+    monkeypatch.setattr("powercontext.service.controller.time.monotonic", monotonic)
+
+    status = ServiceController(adapter, probe=probe, sleep=sleep).install()
+
+    assert status.ok
+    assert clock >= 90.0
+
+
+def test_service_controller_stops_waiting_once_the_native_job_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = FakeAdapter(tmp_path)
+    clock = 0.0
+
+    def monotonic() -> float:
+        return clock
+
+    def sleep(delay: float) -> None:
+        nonlocal clock
+        clock += delay
+
+    def probe(endpoint: str) -> ProbeResult:
+        return ProbeResult(ProbeState.UNREACHABLE, f"cannot reach {endpoint}")
+
+    def start(*, reload_definition: bool) -> None:
+        adapter.events.append(f"start:{reload_definition}")
+        adapter.manager = ManagerState.FAILED
+
+    monkeypatch.setattr("powercontext.service.controller.time.monotonic", monotonic)
+    monkeypatch.setattr(adapter, "start", start)
+
+    with pytest.raises(ServiceError, match="did not become live"):
+        ServiceController(adapter, probe=probe, sleep=sleep).install()
+
+    # The job is gone, so the grace period must not be entered at all.
+    assert 60.0 <= clock < 62.0
+
+
+def test_service_controller_gives_up_after_the_grace_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = FakeAdapter(tmp_path)
+    clock = 0.0
+
+    def monotonic() -> float:
+        return clock
+
+    def sleep(delay: float) -> None:
+        nonlocal clock
+        clock += delay
+
+    def probe(endpoint: str) -> ProbeResult:
+        return ProbeResult(ProbeState.UNREACHABLE, f"cannot reach {endpoint}")
+
+    monkeypatch.setattr("powercontext.service.controller.time.monotonic", monotonic)
+
+    # FakeAdapter.start() leaves the manager ACTIVE, so the port is the only thing missing.
+    with pytest.raises(ServiceError, match="did not become live"):
+        ServiceController(adapter, probe=probe, sleep=sleep).install()
+
+    # A running job earns a bounded extension, never an unbounded wait.
+    assert 180.0 <= clock < 182.0
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="login auto-start opt-out is Windows-specific")
@@ -672,6 +791,23 @@ def test_service_install_accepts_a_private_environment_file(
     assert adapter.definition.endpoint == "http://127.0.0.1:8123"
     assert adapter.definition.env_file is not None
     assert adapter.definition.env_file.path == str(environment)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="UDS listeners are supported on Unix platforms")
+def test_service_install_rejects_uds_before_registering_or_starting(tmp_path: Path) -> None:
+    environment = tmp_path / "powercontext.env"
+    content = "POWERCONTEXT_SERVER_HTTP_UDS=/run/powercontext/core.sock\n"
+    environment.write_text(content, encoding="utf-8")
+    environment.chmod(0o600)
+    adapter = FakeAdapter(tmp_path)
+
+    with pytest.raises(ServiceError, match="require a TCP Server listener") as raised:
+        ServiceController(adapter).install(env_file=environment)
+
+    assert raised.value.exit_code == 2
+    assert adapter.events == []
+    assert adapter.definition is None
+    assert environment.read_text(encoding="utf-8") == content
 
 
 def test_service_install_does_not_inherit_an_unrecorded_shell_data_directory(
@@ -1173,6 +1309,49 @@ def test_launchd_loaded_registration_requires_matching_path_arguments_and_metada
         Mock(return_value=subprocess.CompletedProcess(["launchctl"], 0, foreign, "")),
     )
     assert adapter.loaded_registration().state is ManagerOwnershipState.FOREIGN
+
+
+@pytest.mark.parametrize("padding", [1, 2], ids=["single-padding", "double-padding"])
+def test_launchd_loaded_registration_reads_metadata_with_consumed_equals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    padding: int,
+) -> None:
+    """`launchctl` echoes `=`-terminated values as `NAME=value =>` and drops the padding."""
+    adapter = LaunchdUserAdapter(home=tmp_path, uid=501)
+    base = _definition(tmp_path)
+    definition: ServiceDefinition | None = None
+    metadata = ""
+    for suffix in range(3):
+        candidate = replace(base, data_dir=f"{base.data_dir}{'x' * suffix}")
+        encoded = encode_metadata(candidate)
+        if encoded.endswith("=" * padding) and not encoded.endswith("=" * (padding + 1)):
+            definition, metadata = candidate, encoded
+            break
+    assert definition is not None
+
+    arguments = plistlib.loads(adapter.render(definition))["ProgramArguments"]
+    rendered_arguments = "\n".join(f"    {value}" for value in arguments)
+    echoed_metadata = metadata.rstrip("=")
+    output = (
+        f"path = {adapter.artifact_path}\n"
+        f"program = {arguments[0]}\n"
+        "arguments = {\n"
+        f"{rendered_arguments}\n"
+        "}\n"
+        "environment = {\n"
+        "    POWERCONTEXT_SERVICE_OWNED => true\n"
+        f"    POWERCONTEXT_SERVICE_METADATA={echoed_metadata} =>\n"
+        "}\n"
+        "state = running\n"
+    )
+    monkeypatch.setattr(
+        adapter,
+        "_run",
+        Mock(return_value=subprocess.CompletedProcess(["launchctl"], 0, output, "")),
+    )
+
+    assert adapter.loaded_registration().state is ManagerOwnershipState.OWNED
 
 
 def test_launchd_loaded_registration_recognizes_an_intact_legacy_definition(
@@ -1716,7 +1895,7 @@ def test_service_launcher_hands_control_to_the_foreground_server_runner(
 ) -> None:
     run_server = Mock()
     monkeypatch.setattr(
-        service_launcher,
+        service_probe,
         "probe_server",
         lambda _endpoint: ProbeResult(ProbeState.UNREACHABLE, "not listening"),
     )
@@ -1731,6 +1910,29 @@ def test_service_launcher_hands_control_to_the_foreground_server_runner(
     assert run_server.call_args.args[0].http.port == 8000
 
 
+@pytest.mark.skipif(os.name == "nt", reason="UDS listeners are supported on Unix platforms")
+def test_service_launcher_rejects_uds_before_probing_or_starting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    environment = tmp_path / "powercontext.env"
+    environment.write_text("POWERCONTEXT_SERVER_HTTP_UDS=/run/powercontext/core.sock\n", encoding="utf-8")
+    environment.chmod(0o600)
+    definition = _definition(tmp_path, env_file=load_protected_environment_file(environment).identity)
+    probe = Mock()
+    run_server = Mock()
+    monkeypatch.setattr(service_probe, "probe_server", probe)
+    monkeypatch.setattr("powercontext.server.cli._run_configured_server", run_server)
+
+    exit_code = service_launcher.main(definition.launcher_arguments()[3:])
+
+    assert exit_code == 1
+    assert "require a TCP Server listener" in caplog.text
+    probe.assert_not_called()
+    run_server.assert_not_called()
+
+
 def test_service_launcher_pins_the_recorded_data_directory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1742,7 +1944,7 @@ def test_service_launcher_pins_the_recorded_data_directory(
     recorded_data = tmp_path / "recorded-data"
     observed_data: list[Path] = []
     monkeypatch.setattr(
-        service_launcher,
+        service_probe,
         "probe_server",
         lambda _endpoint: ProbeResult(ProbeState.UNREACHABLE, "not listening"),
     )
@@ -1768,7 +1970,7 @@ def test_service_launcher_does_not_start_over_an_existing_powercontext_server(
 ) -> None:
     run_server = Mock()
     monkeypatch.setattr(
-        service_launcher,
+        service_probe,
         "probe_server",
         lambda endpoint: ProbeResult(ProbeState.LIVE, f"{endpoint} status=ok"),
     )
@@ -1787,7 +1989,7 @@ def test_service_launcher_can_redirect_server_output_to_owned_log_files(
     stdout_path = tmp_path / "logs" / "server.stdout.log"
     stderr_path = tmp_path / "logs" / "server.stderr.log"
     monkeypatch.setattr(
-        service_launcher,
+        service_probe,
         "probe_server",
         lambda _endpoint: ProbeResult(ProbeState.UNREACHABLE, "not listening"),
     )
@@ -1814,6 +2016,35 @@ def test_service_launcher_can_redirect_server_output_to_owned_log_files(
     assert stderr_path.read_text(encoding="utf-8") == "server error\n"
 
 
+@pytest.mark.parametrize("file_enabled", [True, False])
+def test_service_launcher_uses_bounded_file_logging_for_redirected_output(tmp_path, monkeypatch, file_enabled) -> None:
+    observed = []
+    environment = tmp_path / "service.env"
+    values = "POWERCONTEXT_SERVER_LOGGING_FORMAT=json\n" if file_enabled else "POWERCONTEXT_SERVER_LOGGING_FILE=false\n"
+    environment.write_text(values, encoding="utf-8")
+    environment.chmod(0o600)
+    _secure_windows_file(environment)
+    definition = _definition(
+        tmp_path, data_dir=str(tmp_path), env_file=load_protected_environment_file(environment).identity
+    )
+    monkeypatch.setattr(
+        service_probe, "probe_server", lambda _endpoint: ProbeResult(ProbeState.UNREACHABLE, "not listening")
+    )
+    monkeypatch.setattr(
+        "powercontext.server.cli._run_configured_server", lambda settings: observed.append(settings.logging)
+    )
+    assert (
+        service_launcher.main([
+            *definition.launcher_arguments()[3:],
+            "--stdout",
+            str(tmp_path / "logs" / "server.stdout.log"),
+        ])
+        == 0
+    )
+    assert observed[0].file == file_enabled
+    assert observed[0].directory == tmp_path / "logs"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="launchd bootstrap retry state is POSIX-specific")
 def test_launchd_launcher_stops_after_a_bounded_number_of_rapid_failures(
     tmp_path: Path,
@@ -1838,3 +2069,85 @@ def test_launchd_launcher_stops_after_a_bounded_number_of_rapid_failures(
 
     assert [service_bootstrap.main(arguments) for _ in range(4)] == [1, 1, 0, 0]
     assert not retry_token.exists()
+
+
+@pytest.mark.parametrize("adapter_kind", ["launchd", "systemd", "windows"])
+def test_v2_artifacts_keep_writing_device_and_tolerate_shifted_or_omitted_device(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter_kind: str,
+) -> None:
+    environment = tmp_path / "powercontext.env"
+    environment.write_text(
+        f"{POWERCONTEXT_HOME_ENV}={tmp_path / 'data'}\nPOWERCONTEXT_SERVER_HTTP_PORT=8000\n",
+        encoding="utf-8",
+    )
+    environment.chmod(0o600)
+    _secure_windows_file(environment)
+
+    identity = load_protected_environment_file(environment).identity
+    if adapter_kind == "launchd":
+        adapter: LaunchdUserAdapter | SystemdUserAdapter | WindowsTaskSchedulerAdapter = LaunchdUserAdapter(
+            home=tmp_path, uid=501
+        )
+    elif adapter_kind == "systemd":
+        adapter = SystemdUserAdapter(config_home=tmp_path)
+    else:
+        adapter = WindowsTaskSchedulerAdapter(
+            config_home=tmp_path,
+            user_account="DESKTOP\\user",
+            user_sid="S-1-5-21-1",
+        )
+        if os.name != "nt":
+            identity = replace(identity, owner_sid="S-1-5-21-1")
+
+    encoding = "utf-16" if adapter_kind == "windows" else "utf-8"
+    for expected_device in (environment.stat().st_dev + 99, None):
+        candidate_identity = replace(identity, device=expected_device)
+        candidate_definition = _definition(tmp_path, env_file=candidate_identity)
+        rendered = adapter.render(candidate_definition)
+        assert ("--env-file-device" in rendered.decode(encoding)) is (expected_device is not None)
+        adapter.write(rendered)
+
+        inspected = adapter.inspect()
+        assert inspected.state is RegistrationState.INSTALLED
+        assert inspected.definition == candidate_definition
+        assert inspected.definition is not None and inspected.definition.env_file is not None
+        assert inspected.definition.env_file.device == expected_device
+        if adapter_kind != "windows" or os.name == "nt":
+            assert (
+                definition_state(
+                    inspected.definition,
+                    package_version=candidate_definition.package_version,
+                    python_executable=candidate_definition.python_executable,
+                )
+                is DefinitionState.CURRENT
+            )
+
+    if adapter_kind == "windows" and os.name != "nt":
+        return
+
+    monkeypatch.setattr(adapter, "platform_support", lambda: (SupportState.SUPPORTED, "supported"))
+    monkeypatch.setattr(adapter, "support", lambda: (SupportState.SUPPORTED, "supported"))
+    monkeypatch.setattr(
+        adapter,
+        "loaded_registration",
+        lambda: ManagerRegistration(ManagerOwnershipState.NOT_LOADED),
+    )
+    monkeypatch.setattr(adapter, "reload", lambda: None)
+    monkeypatch.setattr(adapter, "enable", lambda: None)
+    monkeypatch.setattr(adapter, "start", lambda *, reload_definition: None)
+    controller = ServiceController(
+        adapter,
+        probe=lambda endpoint: ProbeResult(ProbeState.LIVE, f"{endpoint} status=ok"),
+        readiness_probe=lambda endpoint: ProbeResult(ProbeState.LIVE, f"{endpoint} status=ok"),
+    )
+
+    status = controller.install(env_file=environment)
+
+    assert status.definition is DefinitionState.CURRENT
+    updated = adapter.inspect()
+    assert updated.state is RegistrationState.INSTALLED
+    assert updated.content is not None and "--env-file-device" in updated.content.decode(encoding)
+    assert updated.definition is not None and updated.definition.env_file is not None
+    assert updated.definition.env_file.device == environment.stat().st_dev

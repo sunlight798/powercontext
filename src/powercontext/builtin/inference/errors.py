@@ -16,11 +16,86 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Literal
+
 from powercontext.errors import PowerContextError
+
+if TYPE_CHECKING:
+    from powercontext.builtin.inference.budget import AdmissionDecision
+    from powercontext.builtin.inference.models import InferenceUsage
 
 
 class InferenceError(PowerContextError):
     """Base exception for stable PowerContext inference failures."""
+
+    usage: InferenceUsage | None = None
+
+
+class InferencePrivacyError(InferenceError):
+    """A required check prevented sending or releasing model content.
+
+    This is intentionally neither an unavailable-provider error nor a validation
+    error: advisory fallbacks and smaller-window retries cannot consume it.
+    """
+
+    def __init__(
+        self,
+        phase: Literal["before_send", "before_release"],
+        decision: Literal["block", "withhold"],
+        reason_codes: tuple[str, ...],
+        *,
+        usage: InferenceUsage | None = None,
+    ) -> None:
+        self.phase = phase
+        self.decision = decision
+        self.reason_codes = reason_codes
+        self.usage = usage
+        super().__init__(f"inference privacy {decision} at {phase}")
+
+
+def find_privacy_error(error: BaseException) -> InferencePrivacyError | None:
+    """Recover a protected-transport rejection wrapped by an upstream SDK."""
+
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        if isinstance(current, InferencePrivacyError):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
+class InferenceBudgetExceededError(InferenceError):
+    """A protected request could not be admitted against its effective budget.
+
+    This is a local, pre-send fact: the request never reached the provider. It is
+    neither an unavailable-provider error nor an invalid-output error, so
+    advisory fallbacks and output retries must not consume it.
+    """
+
+    code = "inference_budget_exceeded"
+    requests_sent: int = 0
+
+    def __init__(self, decision: AdmissionDecision) -> None:
+        self.decision = decision
+        super().__init__(f"inference budget exceeded for {decision.operation} ({decision.dimension})")
+
+    def details(self) -> dict[str, object]:
+        return self.decision.details()
+
+
+def find_admission_error(error: BaseException) -> InferenceError | None:
+    """Recover a local rejection wrapped as an SDK connection failure."""
+
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        if isinstance(current, (InferenceBudgetExceededError, InferenceConfigurationError)):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
 
 
 class InferenceConfigurationError(InferenceError, RuntimeError):
@@ -30,9 +105,13 @@ class InferenceConfigurationError(InferenceError, RuntimeError):
 class InferenceUnavailableError(InferenceError, RuntimeError):
     """Raised when a transient provider failure prevents inference."""
 
-    def __init__(self, operation: str) -> None:
+    def __init__(self, operation: str, detail: str | None = None) -> None:
         self.operation = operation
-        super().__init__(f"inference is temporarily unavailable for {operation}")
+        self.detail = detail
+        message = f"inference is temporarily unavailable for {operation}"
+        if detail is not None:
+            message = f"{message}: {detail}"
+        super().__init__(message)
 
 
 class InferenceTimeoutError(InferenceError, TimeoutError):

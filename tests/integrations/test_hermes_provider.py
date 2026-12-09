@@ -15,19 +15,24 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import importlib.util
 import json
 import logging
+import os
 import re
 import sys
 import threading
 import types
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 from jsonschema import ValidationError, validate
+
+from tests.git_worktree_support import check_worktree_fallback, make_git_layout
 
 HERMES_ROOT = Path(__file__).parents[2] / "integrations" / "hermes"
 _HERMES_MODULE_NAMES = (
@@ -59,12 +64,15 @@ def hermes_modules(monkeypatch):
 
 
 class FakeClient:
+    # A subclass or a test sets the configured Authorization value; the provider reads it like the real client's.
+    authorization: str | None = None
+
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
         self.base_url = "http://powercontext.test:8000"
         self._remember_count = 0
-        self._revision = 0
         self._memory_entries: dict[str, dict[str, Any]] = {}
+        self._memory_history: dict[tuple[str, int], dict[str, Any]] = {}
         self.memory_extraction = True
         self.default_scope_id = "scp_00000000000000000000000000"
         self.scope_bindings: dict[tuple[str, str, str], str] = {}
@@ -106,48 +114,73 @@ class FakeClient:
 
     def search_memory(self, scope_id, query, *, limit, mode):
         self.calls.append(("search_memory", (scope_id, query), {"limit": limit, "mode": mode}))
-        hits = [
-            {"text": text, "citation": citation}
-            for text, citation in self._memory_entries.items()
-            if query.lower() in text.lower()
-        ]
-        return {"hits": hits or [{"text": "a memory"}]}
+        return {
+            "mode": "fts",
+            "hits": [
+                {"memory": json.loads(json.dumps(record)), "score": 1 / 61, "matched_by": ["text"]}
+                for text, record in self._memory_entries.items()
+                if query.lower() in text.lower() and record["state"] == "active"
+            ][:limit],
+        }
 
     def get_memory_entry(self, scope_id, citation):
         self.calls.append(("get_memory_entry", (scope_id, citation), {}))
-        return {"text": "a memory"}
+        ref = citation.get("artifact", citation)
+        return json.loads(json.dumps(self._memory_history[(ref["artifact_id"], ref["revision"])]))
 
     def remember_memory(self, scope_id, *, kind, text, reason=None):
         self._remember_count += 1
-        self._revision += 1
-        for citation in self._memory_entries.values():
-            citation["memory_ref"]["revision"] = self._revision
-        citation = {
-            "memory_ref": {
-                "family": "memory",
-                "artifact_id": f"memory-{self._remember_count}",
-                "revision": self._revision,
-            },
-            "entry_id": f"entry-{self._remember_count}",
-            "entry_version_id": f"entry-version-{self._remember_count}",
+        record = {
+            "artifact": {"family": "atomic-memory", "artifact_id": f"am-{self._remember_count}", "revision": 1},
+            "kind": kind,
+            "text": text,
+            "state": "active",
+            "state_version": 0,
+            "merged_into_id": None,
         }
-        self._memory_entries[text] = citation
+        self._memory_entries[text] = record
+        self._memory_history[(record["artifact"]["artifact_id"], 1)] = {
+            **record["artifact"],
+            "scope_id": scope_id,
+            "content": {"kind": kind, "text": text},
+        }
         self.calls.append(("remember_memory", (scope_id, kind, text), {"reason": reason}))
-        return {
-            "status": "remembered",
-            "entry": {"citation": citation},
+        return {"changed": True, "records": [json.loads(json.dumps(record))]}
+
+    def revise_memory_entry(self, scope_id, citation, *, kind, text):
+        ref = citation.get("artifact", citation)
+        old_text, record = next(
+            (key, value)
+            for key, value in self._memory_entries.items()
+            if value["artifact"]["artifact_id"] == ref["artifact_id"]
+        )
+        assert record["artifact"] == ref
+        assert record["state"] in {"active", "forgotten"}
+        updated = {**record, "artifact": {**ref, "revision": ref["revision"] + 1}, "kind": kind, "text": text}
+        self._memory_entries.pop(old_text)
+        self._memory_entries[text] = updated
+        revision: dict[str, Any] = {
+            **updated["artifact"],
+            "scope_id": scope_id,
+            "content": {"kind": kind, "text": text},
         }
+        self._memory_history[(ref["artifact_id"], revision["revision"])] = revision
+        self.calls.append(("revise_memory_entry", (scope_id, citation), {"kind": kind, "text": text}))
+        return revision
+
+    def get_memory_state(self, scope_id, citation):
+        ref = citation.get("artifact", citation)
+        record = next(value for value in self._memory_entries.values() if value["artifact"] == ref)
+        self.calls.append(("get_memory_state", (scope_id, citation), {}))
+        return {"artifact": dict(record["artifact"]), "state_version": record["state_version"]}
 
     def retire_memory_entry(self, scope_id, citation, *, reason=None):
-        assert citation["memory_ref"]["revision"] == self._revision
-        self._revision += 1
-        identity = (citation["entry_id"], citation["entry_version_id"])
-        for text, stored in list(self._memory_entries.items()):
-            if (stored["entry_id"], stored["entry_version_id"]) == identity:
-                del self._memory_entries[text]
-                break
+        record = next(value for value in self._memory_entries.values() if value["artifact"] == citation["artifact"])
+        assert record["state_version"] == citation["state_version"]
+        record["state"] = "forgotten"
+        record["state_version"] += 1
         self.calls.append(("retire_memory_entry", (scope_id, citation), {"reason": reason}))
-        return {"status": "retired"}
+        return {"changed": True, "records": [json.loads(json.dumps(record))]}
 
     def get_liveness(self):
         self.calls.append(("get_liveness", (), {}))
@@ -179,12 +212,18 @@ def provider_and_client(tmp_path, hermes_modules):
     provider.shutdown()
 
 
+def hermes_provider_module(provider):
+    """The loaded plugin module, so tests can reach its public error types."""
+    return sys.modules[type(provider).__module__]
+
+
 def test_prefetch_uses_profile_and_user_scoped_context(provider_and_client):
     provider, client = provider_and_client
 
     recalled = provider.prefetch("What did we decide about the deployment?")
 
-    assert "remembered project context" in recalled
+    # The Server's prepared content carries the trust policy; the provider adds only its heading.
+    assert recalled == "## PowerContext recalled context\n\nremembered project context"
     assert client.calls[0] == (
         "prepare_context",
         ("scp_00000000000000000000000000", "What did we decide about the deployment?"),
@@ -228,6 +267,93 @@ def test_evaluation_trace_is_partitioned_by_session_and_records_parent(tmp_path,
     index_events = [json.loads(line) for line in (trace_dir / "index.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [event["session_id"] for event in index_events] == ["session-1", "session-2"]
     assert index_events[1]["parent_session_id"] == "session-1"
+
+
+def test_evaluation_trace_redacts_a_credential_the_query_bound_cuts_through(tmp_path, hermes_modules):
+    provider_module, _cli_module = hermes_modules
+    client = FakeClient()
+    provider = provider_module.PowerContextMemoryProvider(
+        {"evaluation_trace": True},
+        client_factory=lambda _config: client,
+    )
+    provider.initialize("session-1", hermes_home=str(tmp_path), agent_identity="coder", user_id="user-7")
+    # The query keeps the last 8,192 characters, so bounding before scrubbing would drop ``api_key=`` and leave the
+    # bare value.
+    prompt = ("api_key=synthetic-value-2084 " + "filler " * 3000)[:8200]
+
+    provider.prefetch(prompt)
+    provider.shutdown()
+
+    trace_dir = tmp_path / "powercontext" / "evaluation-trace"
+    events = [
+        json.loads(line)
+        for path in sorted((trace_dir / "sessions").glob("*.jsonl"))
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    injections = [event for event in events if event["event_type"] == "powercontext_injection"]
+    assert len(client.calls) == 1
+    assert "synthetic-value-2084" not in client.calls[0][1][1]
+    assert len(injections) == 1
+    assert prompt.endswith(injections[0]["query"][-100:])
+    assert "synthetic-value-2084" not in json.dumps(events)
+
+
+def test_evaluation_trace_keeps_the_plugin_redaction(tmp_path, hermes_modules):
+    provider_module, _cli_module = hermes_modules
+    client = FakeClient()
+    provider = provider_module.PowerContextMemoryProvider(
+        {"evaluation_trace": True},
+        client_factory=lambda _config: client,
+    )
+    provider.initialize("session-1", hermes_home=str(tmp_path), agent_identity="coder", user_id="user-7")
+
+    # The plugin's own rule takes a value from the unindented next line; the shared rule keeps a value on its line and
+    # does not recognize this one.
+    provider.prefetch("X-Api-Key:\nsynthetic-header-2084")
+    provider.shutdown()
+
+    trace_dir = tmp_path / "powercontext" / "evaluation-trace"
+    trace = "".join(path.read_text(encoding="utf-8") for path in (trace_dir / "sessions").glob("*.jsonl"))
+    assert "powercontext_injection" in trace
+    assert "synthetic-header-2084" not in trace
+
+
+PROMPT_PRIVACY_CASES = json.loads(
+    (Path(__file__).resolve().parents[2] / "tests/fixtures/automatic_prompt_privacy.json").read_text(encoding="utf-8")
+)["cases"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [case for case in PROMPT_PRIVACY_CASES if case["sensitive"]],
+    ids=[case["id"] for case in PROMPT_PRIVACY_CASES if case["sensitive"]],
+)
+def test_evaluation_trace_redacts_every_credential_the_recall_query_redacts(tmp_path, hermes_modules, case):
+    provider_module, _cli_module = hermes_modules
+
+    class EchoingClient(FakeClient):
+        authorization = case.get("authorization")
+
+        def prepare_context(self, scope_id, query, *, max_bytes):
+            super().prepare_context(scope_id, query, max_bytes=max_bytes)
+            # Recalled content can repeat a credential stored before this policy applied.
+            return {"status": "ready", "content": f"Remembered: {case['prompt']}"}
+
+    client = EchoingClient()
+    provider = provider_module.PowerContextMemoryProvider(
+        {"evaluation_trace": True},
+        client_factory=lambda _config: client,
+    )
+    provider.initialize("session-1", hermes_home=str(tmp_path), agent_identity="coder", user_id="user-7")
+
+    provider.prefetch(case["prompt"])
+    provider.shutdown()
+
+    trace_dir = tmp_path / "powercontext" / "evaluation-trace"
+    trace = "".join(path.read_text(encoding="utf-8") for path in (trace_dir / "sessions").glob("*.jsonl"))
+    assert "powercontext_injection" in trace
+    for marker in ("synthetic-value-2084", "synthetic_value_2084", "SyntheticValue2084"):
+        assert marker not in trace
 
 
 def test_evaluation_trace_slash_command_reads_named_session(tmp_path, hermes_modules):
@@ -404,43 +530,77 @@ def test_standalone_command_companion_keeps_interleaved_sessions_isolated():
         sys.modules.pop(module_name, None)
 
 
-def test_queue_prefetch_honors_max_bytes_environment_override(provider_and_client, monkeypatch):
+def test_queue_prefetch_sends_nothing_and_the_next_prefetch_prepares_its_own_prompt(provider_and_client):
     provider, client = provider_and_client
-    monkeypatch.setenv("POWERCONTEXT_HERMES_MAX_BYTES", "16000")
+    before = list(client.calls)
 
-    provider.queue_prefetch("What did we decide about the deployment?")
+    # Hermes queues after turn N with that turn's text, then prefetches turn N+1 with the next prompt.
+    provider.queue_prefetch("What did we decide about the deployment?", session_id="session-1")
     provider._wait_for_background()
+    assert client.calls == before
 
-    assert client.calls[0] == (
-        "prepare_context",
-        ("scp_00000000000000000000000000", "What did we decide about the deployment?"),
-        {"max_bytes": 16000},
-    )
+    recalled = provider.prefetch("Which database does staging use?", session_id="session-1")
+
+    assert "remembered project context" in recalled
+    prepares = [call for call in client.calls if call[0] == "prepare_context"]
+    assert [call[1] for call in prepares] == [("scp_00000000000000000000000000", "Which database does staging use?")]
 
 
-def test_queue_prefetch_does_not_wait_for_http(provider_and_client):
-    provider, client = provider_and_client
-    started = threading.Event()
-    release = threading.Event()
-    caller_done = threading.Event()
+@pytest.mark.parametrize("source", ["config_file", "environment"])
+def test_prompt_recall_off_prepares_nothing_and_drops_the_prepare_tool(tmp_path, hermes_modules, monkeypatch, source):
+    provider_module, _cli_module = hermes_modules
+    default_client = FakeClient()
+    default = provider_module.PowerContextMemoryProvider(client_factory=lambda _config: default_client)
+    default.initialize("session-0", hermes_home=str(tmp_path / "default"), agent_identity="coder")
+    try:
+        # By default the provider prepares each prompt and offers the prepare tool.
+        assert "remembered project context" in default.prefetch("Which database does staging use?")
+        assert "powercontext_prepare_context" in {schema["name"] for schema in default.get_tool_schemas()}
+    finally:
+        default.shutdown()
 
-    def blocked_prepare(*args, **kwargs):
-        started.set()
-        release.wait(timeout=1)
-        return {"status": "ready", "content": "context"}
+    off_home = tmp_path / "off"
+    if source == "config_file":
+        (off_home / "powercontext").mkdir(parents=True)
+        (off_home / "powercontext" / "config.json").write_text(json.dumps({"prompt_recall": False}), encoding="utf-8")
+    else:
+        monkeypatch.setenv("POWERCONTEXT_HERMES_PROMPT_RECALL", "false")
+    client = FakeClient()
+    provider = provider_module.PowerContextMemoryProvider(client_factory=lambda _config: client)
+    provider.initialize("session-1", hermes_home=str(off_home), agent_identity="coder")
+    try:
+        before = list(client.calls)
+        assert provider.prefetch("Which database does staging use?", session_id="session-1") == ""
+        provider.queue_prefetch("Which database does staging use?", session_id="session-1")
+        provider._wait_for_background()
+        assert client.calls == before
+        assert provider.recall_status() is None
 
-    client.prepare_context = blocked_prepare
-    caller = threading.Thread(
-        target=lambda: (provider.queue_prefetch("query"), caller_done.set()),
-        daemon=True,
-    )
-    caller.start()
+        names = {schema["name"] for schema in provider.get_tool_schemas()}
+        assert "powercontext_prepare_context" not in names
+        assert {"powercontext_search_memory", "powercontext_remember", "powercontext_capture_source"} <= names
+        # Hermes builds its tool routes before initialize() reads the config file, so a call is refused as well.
+        refused = json.loads(provider.handle_tool_call("powercontext_prepare_context", {"query": "staging"}))
+        assert refused == {"error": "Unknown PowerContext tool: powercontext_prepare_context"}
+        assert client.calls == before
+    finally:
+        provider.shutdown()
 
-    assert started.wait(timeout=1)
-    assert caller_done.wait(timeout=0.2)
-    release.set()
-    caller.join(timeout=1)
+
+def test_prompt_recall_off_keeps_turn_capture_tools_and_flush(make_provider):
+    provider, client = make_provider({"prompt_recall": False})
+    before = len(client.calls)
+
+    assert provider.prefetch("Use uv for the integration.", session_id="session-1") == ""
+    provider.sync_turn("Use uv for the integration.", "I will add a uv check.", session_id="session-1")
     provider._wait_for_background()
+    search = json.loads(provider.handle_tool_call("powercontext_search_memory", {"query": "uv"}))
+    provider.on_session_end([])
+
+    assert search == {"mode": "fts", "hits": []}
+    calls = client.calls[before:]
+    assert [call[0] for call in calls] == ["capture_content", "search_memory", "get_capabilities", "flush_memory"]
+    assert calls[0][2]["metadata"]["kind"] == "hermes-turn"
 
 
 def test_json_config_is_loaded_from_hermes_home(tmp_path, hermes_modules):
@@ -480,6 +640,8 @@ def test_memory_setup_schema_exposes_powercontext_configuration(hermes_modules):
     assert fields["authorization"]["env_var"] == "POWERCONTEXT_HERMES_AUTHORIZATION"
     assert fields["capture_pre_compress"]["choices"] == ["true", "false"]
     assert "capture_turns" in fields
+    assert fields["prompt_recall"]["default"] == "true"
+    assert fields["prompt_recall"]["choices"] == ["true", "false"]
     assert "flush_on_session_end" in fields
     assert fields["scope_id"]["default"] == ""
     assert "scope_binding" not in fields
@@ -518,6 +680,224 @@ def test_sync_turn_is_flushed_before_session_end(provider_and_client):
     assert names == ["capture_content", "get_capabilities", "flush_memory"]
     assert client.calls[0][1][0] == "scp_00000000000000000000000000"
     assert client.calls[0][2]["metadata"]["kind"] == "hermes-turn"
+
+
+@pytest.mark.parametrize("extra", [-1, 0, 1])
+def test_turn_coverage_uses_the_uncut_pair_and_preserves_identity(provider_and_client, extra):
+    provider, client = provider_and_client
+    user = "文" * (50_000 - len("[user]\n\n\n[assistant]\nok") + extra)
+    projected = f"[user]\n{user}\n\n[assistant]\nok"
+    provider.sync_turn(user, "ok", session_id="session-1")
+    provider.sync_turn(user, "ok", session_id="session-1")
+    provider._wait_for_background()
+
+    first, replay = client.calls
+    assert first == replay
+    assert first[1][1] == provider._turn_source_id("session-1", user, "ok")
+    assert first[1][2] == projected[:50_000]
+    coverage = first[2]["metadata"]["powercontext_capture_coverage"]
+    assert coverage["status"] == ("partial" if extra > 0 else "complete")
+    assert coverage["reasons"] == (["character_limit"] if extra > 0 else [])
+
+
+def test_turn_marker_is_data_and_empty_pairs_are_not_captured(provider_and_client):
+    provider, client = provider_and_client
+    provider.sync_turn("", "")
+    provider.sync_turn("", "[truncated 999 bytes]")
+    provider._wait_for_background()
+
+    assert len(client.calls) == 1
+    assert client.calls[0][2]["metadata"]["powercontext_capture_coverage"]["status"] == "complete"
+
+
+def test_optional_partial_checkpoint_does_not_skip_uncaptured_entries(provider_and_client):
+    provider, client = provider_and_client
+    provider._config["capture_pre_compress"] = True
+    first = {"role": "user", "content": "a" * 20_000}
+    second = {"role": "assistant", "content": "b" * 20_000}
+    provider.on_pre_compress([first, second])
+    provider.on_pre_compress([first, second])
+    provider.on_pre_compress([first, second])
+
+    captures = [call for call in client.calls if call[0] == "capture_content"]
+    assert len(captures) == 2
+    assert captures[0][1][2] == "[user] " + first["content"]
+    assert captures[1][1][2] == "[assistant] " + second["content"]
+    assert captures[0][2]["metadata"]["powercontext_capture_coverage"]["reasons"] == ["character_limit"]
+    assert captures[1][2]["metadata"]["powercontext_capture_coverage"]["status"] == "complete"
+
+
+def test_optional_oversized_first_entry_creates_no_empty_source(provider_and_client):
+    provider, client = provider_and_client
+    provider._config["capture_pre_compress"] = True
+    provider.on_pre_compress([{"role": "user", "content": "x" * 30_001}])
+    assert client.calls == []
+    assert provider._precompress_snapshot == []
+
+
+@pytest.mark.parametrize("first_partial", [False, True])
+def test_checkpoint_replay_preserves_its_first_declaration_after_lost_ack(
+    provider_and_client, monkeypatch, first_partial
+):
+    provider, client = provider_and_client
+    module = hermes_provider_module(provider)
+    provider._config["capture_pre_compress"] = True
+    stored = {}
+    attempts = []
+    lost_ack = module.PowerContextTransportError("Acknowledgement lost after capture committed")
+
+    def capture(scope_id, *, source_id, content, metadata):
+        payload = json.loads(json.dumps({"content": content, "metadata": metadata}))
+        identity = (scope_id, source_id)
+        attempts.append((identity, payload))
+        if identity in stored and stored[identity] != payload:
+            raise module.PowerContextHTTPError(409, path="/v1/sources/content")
+        stored[identity] = payload
+        if len(attempts) == 1:
+            raise lost_ack
+        return {}
+
+    monkeypatch.setattr(client, "capture_content", capture)
+    prefix = [{"role": "user", "content": "Already stored."}]
+    oversized_window = [*prefix, {"role": "assistant", "content": "x" * 30_001}]
+    provider.on_pre_compress(oversized_window if first_partial else prefix)
+    assert provider._precompress_snapshot == []
+    provider.on_pre_compress(prefix if first_partial else oversized_window, require_checkpoint=first_partial)
+    provider.on_pre_compress(prefix, require_checkpoint=True)
+    with pytest.raises(module.PreCompressCheckpointError):
+        provider.on_pre_compress(oversized_window, require_checkpoint=True)
+
+    assert len(stored) == 1
+    assert len(attempts) == 2
+    assert attempts[0] == attempts[1]
+    assert attempts[0][1]["metadata"]["powercontext_capture_coverage"]["status"] == (
+        "partial" if first_partial else "complete"
+    )
+    assert len(provider._precompress_snapshot) == 1
+
+
+@pytest.mark.parametrize("first_partial", [False, True])
+def test_checkpoint_recomputes_declaration_after_definitive_rejection(provider_and_client, monkeypatch, first_partial):
+    """A definitive rejection proves nothing was persisted, so a later retry of the
+    same prefix recomputes its declaration from the new host window."""
+    provider, client = provider_and_client
+    module = hermes_provider_module(provider)
+    provider._config["capture_pre_compress"] = True
+    attempts = []
+    rejection = module.PowerContextHTTPError(401, path="/v1/sources/content")
+
+    def capture(scope_id, *, source_id, content, metadata):
+        attempts.append(json.loads(json.dumps(metadata)))
+        if len(attempts) == 1:
+            raise rejection
+        return {}
+
+    monkeypatch.setattr(client, "capture_content", capture)
+    prefix = [{"role": "user", "content": "Already stored."}]
+    oversized_window = [*prefix, {"role": "assistant", "content": "x" * 30_001}]
+    provider.on_pre_compress(oversized_window if first_partial else prefix)
+    provider.on_pre_compress(prefix if first_partial else oversized_window)
+
+    assert len(attempts) == 2
+    expected = ("partial", "complete") if first_partial else ("complete", "partial")
+    assert attempts[0]["powercontext_capture_coverage"]["status"] == expected[0]
+    assert attempts[1]["powercontext_capture_coverage"]["status"] == expected[1]
+
+
+@pytest.mark.parametrize("first_partial", [False, True])
+def test_definitive_rejection_after_uncertain_attempt_keeps_frozen_declaration(
+    provider_and_client, monkeypatch, first_partial
+):
+    """A later definitive rejection cannot prove an earlier uncertain attempt did not
+    persist, so the frozen declaration survives and is reused on the next retry."""
+    provider, client = provider_and_client
+    module = hermes_provider_module(provider)
+    provider._config["capture_pre_compress"] = True
+    attempts = []
+    lost_ack = module.PowerContextTransportError("Acknowledgement lost after capture committed")
+    rejection = module.PowerContextHTTPError(401, path="/v1/sources/content")
+
+    def capture(scope_id, *, source_id, content, metadata):
+        attempts.append(json.loads(json.dumps(metadata)))
+        if len(attempts) == 1:
+            raise lost_ack
+        if len(attempts) == 2:
+            raise rejection
+        return {}
+
+    monkeypatch.setattr(client, "capture_content", capture)
+    prefix = [{"role": "user", "content": "Already stored."}]
+    oversized_window = [*prefix, {"role": "assistant", "content": "x" * 30_001}]
+    provider.on_pre_compress(oversized_window if first_partial else prefix)
+    provider.on_pre_compress(prefix if first_partial else oversized_window)
+    provider.on_pre_compress(prefix if first_partial else oversized_window)
+
+    assert len(attempts) == 3
+    expected_status = "partial" if first_partial else "complete"
+    for attempt in attempts:
+        assert attempt["powercontext_capture_coverage"]["status"] == expected_status
+
+
+@pytest.mark.parametrize("operation", ["turn", "precompress"])
+@pytest.mark.parametrize("legacy_succeeds", [False, True])
+def test_capture_409_retries_only_the_exact_legacy_payload(
+    provider_and_client, monkeypatch, operation, legacy_succeeds
+):
+    provider, client = provider_and_client
+    module = hermes_provider_module(provider)
+    provider._config["capture_pre_compress"] = True
+    conflict = module.PowerContextHTTPError(409, path="/v1/sources/content")
+    requests = []
+    diagnostics = []
+
+    def capture(scope_id, **payload):
+        requests.append({"scope_id": scope_id, **payload})
+        if len(requests) == 1 or not legacy_succeeds:
+            raise conflict
+        return {}
+
+    monkeypatch.setattr(client, "capture_content", capture)
+    monkeypatch.setattr(provider, "_emit_failure_diagnostic", lambda event, error: diagnostics.append(error))
+    if operation == "turn":
+        provider.sync_turn("Keep the decision.", "Understood.")
+        provider._wait_for_background()
+    elif legacy_succeeds:
+        provider.on_pre_compress([{"role": "user", "content": "Keep the decision."}], require_checkpoint=True)
+    else:
+        with pytest.raises(module.PreCompressCheckpointError):
+            provider.on_pre_compress([{"role": "user", "content": "Keep the decision."}], require_checkpoint=True)
+        assert provider._precompress_snapshot == []
+
+    assert len(requests) == 2
+    original = requests[0]
+    legacy = {
+        **original,
+        "metadata": {
+            key: value for key, value in original["metadata"].items() if key != "powercontext_capture_coverage"
+        },
+    }
+    assert requests[1] == legacy
+    assert "powercontext_capture_coverage" in original["metadata"]
+    assert diagnostics == ([] if legacy_succeeds else [conflict])
+
+
+@pytest.mark.parametrize("status", [401, 403, 503, None])
+def test_capture_does_not_legacy_retry_other_failures(provider_and_client, monkeypatch, status):
+    provider, client = provider_and_client
+    module = hermes_provider_module(provider)
+    failure = (
+        module.PowerContextTransportError("unavailable") if status is None else module.PowerContextHTTPError(status)
+    )
+    attempts = []
+
+    def capture(*args, **kwargs):
+        attempts.append(kwargs)
+        raise failure
+
+    monkeypatch.setattr(client, "capture_content", capture)
+    provider.sync_turn("Keep the decision.", "Understood.")
+    provider._wait_for_background()
+    assert len(attempts) == 1
 
 
 def test_sync_turn_does_not_wait_for_http(provider_and_client):
@@ -602,6 +982,217 @@ def test_pre_compress_filters_roles_and_redacts_secrets(provider_and_client):
     assert "deployment" in content
 
 
+@pytest.mark.parametrize("role", ["user", "assistant"])
+@pytest.mark.parametrize("case", PROMPT_PRIVACY_CASES, ids=[case["id"] for case in PROMPT_PRIVACY_CASES])
+def test_pre_compress_keeps_recognized_credentials_out_of_the_checkpoint(tmp_path, hermes_modules, caplog, case, role):
+    provider_module, _cli_module = hermes_modules
+    helpers = importlib.import_module("plugins.powercontext.helpers")
+    client = FakeClient()
+    client.authorization = case.get("authorization")
+    provider = provider_module.PowerContextMemoryProvider(
+        {"capture_pre_compress": True}, client_factory=lambda _config: client
+    )
+    provider.initialize("session-1", hermes_home=str(tmp_path), agent_identity="coder", user_id="user-7")
+    window = [
+        {"role": "user", "content": "Keep the public API stable."},
+        {"role": role, "content": case["prompt"]},
+    ]
+
+    with caplog.at_level(logging.DEBUG):
+        try:
+            provider.on_pre_compress(window, require_checkpoint=True)
+        finally:
+            provider.shutdown()
+
+    captures = [call for call in client.calls if call[0] == "capture_content"]
+    assert len(captures) == 1
+    content = captures[0][1][2]
+    metadata = captures[0][2]["metadata"]
+    assert metadata["message_count"] == 2
+    assert metadata["powercontext_capture_coverage"]["status"] == "complete"
+    if case["sensitive"]:
+        # The message stays in the window with its credential replaced, so the checkpoint still commits.
+        assert content.startswith("[user] Keep the public API stable.\n")
+        assert "[REDACTED]" in content
+        for marker in ("synthetic-value-2084", "synthetic_value_2084", "SyntheticValue2084"):
+            assert marker not in json.dumps({"content": content, "metadata": metadata})
+            assert marker not in caplog.text
+    else:
+        assert (
+            content == f"[user] Keep the public API stable.\n[{role}] {helpers.redact_secrets(case['prompt'].strip())}"
+        )
+
+
+def test_required_checkpoint_commits_a_window_with_a_recognized_credential_once(provider_and_client):
+    provider, client = provider_and_client
+    provider._config["capture_pre_compress"] = True
+    window = [
+        {"role": "user", "content": "Which header does the deploy job send?"},
+        # The plugin's own rule consumes the scheme word and leaves this value; the shared rule replaces it.
+        {"role": "assistant", "content": "It sends Authorization: Bearer synthetic-value-2084 to the registry."},
+    ]
+
+    provider.on_pre_compress(window, require_checkpoint=True)
+    provider.on_pre_compress(window, require_checkpoint=True)
+    provider.on_pre_compress(
+        [*window, {"role": "user", "content": "Rotate it after the release."}], require_checkpoint=True
+    )
+
+    captures = [call for call in client.calls if call[0] == "capture_content"]
+    assert [capture[1][2] for capture in captures] == [
+        "[user] Which header does the deploy job send?\n[assistant] It sends [REDACTED]",
+        "[user] Rotate it after the release.",
+    ]
+    assert all(capture[2]["metadata"]["powercontext_capture_coverage"]["status"] == "complete" for capture in captures)
+
+
+@pytest.mark.parametrize(
+    "entry,fail_flush",
+    [
+        ("sync_turn", False),
+        ("on_pre_compress", False),
+        ("on_pre_compress", True),
+        ("on_session_end", False),
+        ("on_session_end", True),
+    ],
+)
+def test_private_display_fields_do_not_cross_adapter_boundaries(
+    tmp_path, hermes_modules, caplog, monkeypatch, entry, fail_flush
+):
+    from tests.integration_conformance.hermes.support import (
+        ALLOWED_ASSISTANT,
+        ALLOWED_USER,
+        SECRET_SAMPLE,
+        assert_projected,
+        messages,
+        trace_text,
+    )
+
+    provider_module, _ = hermes_modules
+    client = FakeClient()
+    if fail_flush:
+
+        def failed_flush(scope_id):
+            client.calls.append(("flush_memory", (scope_id,), {}))
+            from plugins.powercontext.client import PowerContextTransportError  # ty: ignore[unresolved-import]
+
+            raise PowerContextTransportError("synthetic extraction unavailable")  # noqa: TRY003 - controlled failure.
+
+        monkeypatch.setattr(client, "flush_memory", failed_flush)
+    provider = provider_module.PowerContextMemoryProvider(
+        {"capture_pre_compress": True, "evaluation_trace": True}, client_factory=lambda _: client
+    )
+    with caplog.at_level(logging.INFO):
+        provider.initialize("fixture-session", hermes_home=str(tmp_path), agent_identity="fixture")
+        try:
+            if entry == "on_pre_compress":
+                provider.on_pre_compress(messages(), require_checkpoint=True)
+            else:
+                # Hermes owns sync's secret normalization. The full synthetic transcript
+                # still contains the original sample, private display data and unknown fields.
+                provider.sync_turn(f"{ALLOWED_USER} [REDACTED]", ALLOWED_ASSISTANT, messages=messages())
+                if entry == "on_session_end":
+                    provider.on_session_end(messages())
+            provider.prefetch(f"{ALLOWED_USER} api_key={SECRET_SAMPLE}")
+        finally:
+            provider.shutdown()
+
+    captures = [call for call in client.calls if call[0] == "capture_content"]
+    assert captures
+    for _, args, kwargs in captures:
+        assert ALLOWED_USER in args[2]
+        assert ALLOWED_ASSISTANT in args[2]
+        assert "[REDACTED]" in args[2]
+        assert_projected(json.dumps({"content": args[2], "metadata": kwargs["metadata"]}))
+    assert any(call[0] == "flush_memory" for call in client.calls) == (entry != "sync_turn")
+    trace = trace_text(tmp_path)
+    assert ALLOWED_USER in trace
+    assert "[REDACTED]" in trace
+    assert_projected(trace)
+    assert_projected(caplog.text)
+    # The query is deliberately raw at the client boundary: prefetch's provider-side
+    # redaction contract applies to its evaluation trace, not to the query request.
+    assert_projected(json.dumps([call for call in client.calls if call[0] != "prepare_context"]))
+
+
+def test_private_display_fields_stay_absent_after_http_sqlite_restart(tmp_path, hermes_modules, caplog):
+    from tests.integration_conformance.hermes.support import assert_projected, exercise_storage
+
+    provider_module, _ = hermes_modules
+    with caplog.at_level(logging.INFO):
+        result = exercise_storage(provider_module.PowerContextMemoryProvider, tmp_path)
+    assert result["restart_readback"]
+    assert_projected(caplog.text)
+
+
+def test_http_late_capture_keeps_scope_and_shutdown_does_not_claim_success(tmp_path, hermes_modules, caplog):
+    from tests.integration_conformance.hermes.support import assert_projected, exercise_scope_shutdown
+
+    provider_module, _ = hermes_modules
+    with caplog.at_level(logging.INFO):
+        result = exercise_scope_shutdown(provider_module.PowerContextMemoryProvider, tmp_path)
+    assert result["unfinished_shutdown_not_persisted"]
+    assert "shutdown dropped 1 queued write(s); active=True" in caplog.text
+    assert_projected(caplog.text)
+
+
+@pytest.fixture
+def make_provider(tmp_path, hermes_modules):
+    """Build an initialized provider for a specific agent context; shut it down after the test."""
+    provider_module, _cli_module = hermes_modules
+    initialized = []
+
+    def _make(config=None, **kwargs):
+        client = FakeClient()
+        provider = provider_module.PowerContextMemoryProvider(config or {}, client_factory=lambda _config: client)
+        provider.initialize(
+            kwargs.pop("session_id", "session-1"),
+            hermes_home=str(tmp_path),
+            agent_identity="coder",
+            **kwargs,
+        )
+        initialized.append(provider)
+        return provider, client
+
+    yield _make
+    for provider in initialized:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("agent_context", "platform"),
+    [("cron", "cli"), ("flush", "cli"), ("subagent", "cli"), ("", "cron"), ("", "subagent")],
+)
+def test_non_primary_agent_context_skips_automatic_writes(make_provider, agent_context, platform):
+    provider, client = make_provider(agent_context=agent_context, platform=platform)
+
+    provider.sync_turn("Scheduled check.", "Everything is green.", session_id="session-1")
+    provider.on_memory_write("add", "user", "The scheduled run prefers uv.")
+    provider._wait_for_background()
+
+    assert [call[0] for call in client.calls] == []
+
+
+@pytest.mark.parametrize(("agent_context", "platform"), [("", ""), ("primary", "cli"), ("primary", "telegram")])
+def test_primary_agent_context_still_writes_turns_and_memories(make_provider, agent_context, platform):
+    provider, client = make_provider(agent_context=agent_context, platform=platform)
+
+    provider.sync_turn("Use uv for the integration.", "I will add a uv check.", session_id="session-1")
+    provider.on_memory_write("add", "user", "The user prefers uv.")
+    provider._wait_for_background()
+
+    assert [call[0] for call in client.calls] == ["capture_content", "remember_memory"]
+
+
+def test_non_primary_agent_context_keeps_recall_available(make_provider):
+    provider, client = make_provider(agent_context="cron", platform="cron")
+
+    recalled = provider.prefetch("What did we decide about the deployment?")
+
+    assert "remembered project context" in recalled
+    assert client.calls[0][0] == "prepare_context"
+
+
 def test_pre_compress_captures_only_new_overlapping_windows(provider_and_client):
     provider, client = provider_and_client
     provider._config["capture_pre_compress"] = True
@@ -637,7 +1228,155 @@ def test_pre_compress_captures_only_new_overlapping_windows(provider_and_client)
     assert len({call[1][1] for call in capture_calls}) == 3
 
 
-def test_memory_write_retires_mapped_entries_for_replace_and_remove(provider_and_client):
+def test_provider_advertises_the_fail_closed_checkpoint_contract(provider_and_client):
+    provider, _client = provider_and_client
+
+    assert provider.pre_compress_checkpoint_api_version == 2
+
+
+def test_pre_compress_prefers_host_normalized_evidence(provider_and_client):
+    provider, client = provider_and_client
+    provider._config["capture_pre_compress"] = True
+
+    provider.on_pre_compress(
+        [{"role": "user", "content": "raw transcript turn"}],
+        evidence_messages=[{"role": "user", "content": "normalized evidence turn"}],
+    )
+
+    content = client.calls[0][1][2]
+    assert "normalized evidence turn" in content
+    assert "raw transcript turn" not in content
+
+
+def test_required_checkpoint_raises_when_capture_is_disabled(provider_and_client):
+    provider, client = provider_and_client
+
+    with pytest.raises(hermes_provider_module(provider).PreCompressCheckpointError):
+        provider.on_pre_compress(
+            [{"role": "user", "content": "Not captured by default."}],
+            require_checkpoint=True,
+        )
+
+    assert client.calls == []
+
+
+def test_required_checkpoint_raises_when_the_transcript_cannot_be_stored(provider_and_client, monkeypatch):
+    provider, client = provider_and_client
+    provider._config["capture_pre_compress"] = True
+    provider_module = hermes_provider_module(provider)
+    failure = provider_module.PowerContextTransportError("server unreachable")
+
+    def capture_fails(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(client, "capture_content", capture_fails)
+
+    with pytest.raises(provider_module.PreCompressCheckpointError):
+        provider.on_pre_compress(
+            [{"role": "user", "content": "Capture me before compression."}],
+            require_checkpoint=True,
+        )
+
+
+def test_optional_checkpoint_still_fails_open_when_the_transcript_cannot_be_stored(provider_and_client, monkeypatch):
+    provider, client = provider_and_client
+    provider._config["capture_pre_compress"] = True
+
+    failure = hermes_provider_module(provider).PowerContextTransportError("server unreachable")
+
+    def capture_fails(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(client, "capture_content", capture_fails)
+
+    assert provider.on_pre_compress([{"role": "user", "content": "Capture me."}]) == ""
+
+
+def test_required_checkpoint_succeeds_when_the_transcript_is_stored(provider_and_client):
+    provider, client = provider_and_client
+    provider._config["capture_pre_compress"] = True
+
+    provider.on_pre_compress(
+        [{"role": "user", "content": "The service must stay backward compatible."}],
+        require_checkpoint=True,
+    )
+
+    assert [call[0] for call in client.calls] == ["capture_content", "get_capabilities", "flush_memory"]
+
+
+def test_required_checkpoint_raises_when_the_transcript_would_be_truncated(provider_and_client):
+    provider, client = provider_and_client
+    provider._config["capture_pre_compress"] = True
+    provider_module = hermes_provider_module(provider)
+
+    with pytest.raises(provider_module.PreCompressCheckpointError):
+        provider.on_pre_compress(
+            [{"role": "user", "content": "x" * 30_001}],
+            require_checkpoint=True,
+        )
+
+    assert client.calls == []
+    assert provider._precompress_snapshot == []
+
+
+def test_required_checkpoint_accepts_a_window_that_is_already_captured(provider_and_client):
+    provider, client = provider_and_client
+    provider._config["capture_pre_compress"] = True
+    window = [
+        {"role": "user", "content": "Only user turn."},
+        {"role": "assistant", "content": "Only assistant turn."},
+    ]
+
+    provider.on_pre_compress(window, require_checkpoint=True)
+    provider.on_pre_compress(window, require_checkpoint=True)
+
+    capture_calls = [call for call in client.calls if call[0] == "capture_content"]
+    assert len(capture_calls) == 1
+
+
+def test_required_checkpoint_raises_when_scope_changes_during_capture(provider_and_client, monkeypatch):
+    provider, client = provider_and_client
+    provider._config["capture_pre_compress"] = True
+    provider_module = hermes_provider_module(provider)
+    capture_content = client.capture_content
+
+    def capture_switches_scope(*args, **kwargs):
+        capture_content(*args, **kwargs)
+        provider._switch_scope("scp_other_scope")
+
+    monkeypatch.setattr(client, "capture_content", capture_switches_scope)
+
+    with pytest.raises(provider_module.PreCompressCheckpointError):
+        provider.on_pre_compress(
+            [{"role": "user", "content": "Capture before the scope switch."}],
+            require_checkpoint=True,
+        )
+
+    assert [call[0] for call in client.calls] == ["capture_content"]
+    assert provider._precompress_snapshot == []
+
+
+def test_committed_checkpoint_survives_a_memory_extraction_failure(provider_and_client, monkeypatch):
+    provider, client = provider_and_client
+    provider._config["capture_pre_compress"] = True
+
+    failure = hermes_provider_module(provider).PowerContextTransportError("flush unavailable")
+
+    def flush_fails(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(client, "flush_memory", flush_fails)
+
+    # The transcript is already stored, so the required checkpoint is still satisfied.
+    provider.on_pre_compress(
+        [{"role": "user", "content": "Capture me before compression."}],
+        require_checkpoint=True,
+    )
+
+    assert [call[0] for call in client.calls] == ["capture_content", "get_capabilities"]
+
+
+def test_memory_write_revises_and_forgets_mapped_artifacts(provider_and_client):
     provider, client = provider_and_client
 
     provider.on_memory_write("add", "user", "The user prefers uv.")
@@ -659,14 +1398,17 @@ def test_memory_write_retires_mapped_entries_for_replace_and_remove(provider_and
 
     assert [call[0] for call in client.calls] == [
         "remember_memory",
-        "search_memory",
-        "retire_memory_entry",
-        "remember_memory",
-        "search_memory",
+        "get_memory_entry",
+        "revise_memory_entry",
+        "get_memory_state",
+        "get_memory_entry",
         "retire_memory_entry",
     ]
-    assert client.calls[2][1][1]["entry_id"] == "entry-1"
-    assert client.calls[5][1][1]["entry_id"] == "entry-2"
+    assert client.calls[2][1][1]["artifact"] == {"family": "atomic-memory", "artifact_id": "am-1", "revision": 1}
+    assert client.calls[5][1][1] == {
+        "artifact": {"family": "atomic-memory", "artifact_id": "am-1", "revision": 2},
+        "state_version": 0,
+    }
 
 
 def test_memory_write_matches_partial_old_text_for_replace_and_remove(provider_and_client):
@@ -689,9 +1431,10 @@ def test_memory_write_matches_partial_old_text_for_replace_and_remove(provider_a
     )
     provider._wait_for_background()
 
-    retire_calls = [call for call in client.calls if call[0] == "retire_memory_entry"]
-    assert [call[1][1]["entry_id"] for call in retire_calls] == ["entry-1", "entry-2"]
-    assert [call[1][1]["memory_ref"]["revision"] for call in retire_calls] == [1, 3]
+    changes = [call for call in client.calls if call[0] in {"revise_memory_entry", "retire_memory_entry"}]
+    assert [call[1][1]["artifact"]["artifact_id"] for call in changes] == ["am-1", "am-1"]
+    assert [call[1][1]["artifact"]["revision"] for call in changes] == [1, 2]
+    assert [call[1][1]["state_version"] for call in changes] == [0, 0]
 
 
 def test_memory_write_does_not_retire_unmapped_same_text(provider_and_client):
@@ -712,7 +1455,7 @@ def test_memory_write_does_not_retire_unmapped_same_text(provider_and_client):
     assert text in client._memory_entries
 
 
-def test_memory_map_refreshes_revision_after_multiple_writes(provider_and_client):
+def test_memory_map_preserves_per_identity_revisions_after_multiple_writes(provider_and_client):
     provider, client = provider_and_client
 
     provider.on_memory_write("add", "user", "The user prefers uv.")
@@ -735,8 +1478,10 @@ def test_memory_map_refreshes_revision_after_multiple_writes(provider_and_client
     )
     provider._wait_for_background()
 
-    retire_calls = [call for call in client.calls if call[0] == "retire_memory_entry"]
-    assert [call[1][1]["memory_ref"]["revision"] for call in retire_calls] == [2, 4]
+    changes = [call for call in client.calls if call[0] in {"revise_memory_entry", "retire_memory_entry"}]
+    assert [call[1][1]["artifact"]["revision"] for call in changes] == [1, 2]
+    assert all(call[1][1]["artifact"]["artifact_id"] == "am-1" for call in changes)
+    assert client._memory_entries["The project uses Python."]["artifact"]["revision"] == 1
 
 
 def test_memory_write_skips_replace_and_remove_without_old_text(provider_and_client):
@@ -751,14 +1496,6 @@ def test_memory_write_skips_replace_and_remove_without_old_text(provider_and_cli
 
 def test_memory_tools_map_to_powercontext_operations(provider_and_client):
     provider, client = provider_and_client
-    citation_args = {
-        "family": "memory",
-        "artifact_id": "memory-1",
-        "revision": 1,
-        "entry_id": "entry-1",
-        "entry_version_id": "entry-version-1",
-    }
-
     search = json.loads(provider.handle_tool_call("powercontext_search_memory", {"query": "deployment"}))
     saved = json.loads(
         provider.handle_tool_call(
@@ -766,13 +1503,15 @@ def test_memory_tools_map_to_powercontext_operations(provider_and_client):
             {"kind": "decision", "text": "Use the Hermes standard Provider interface."},
         )
     )
+    snapshot = {key: saved["records"][0][key] for key in ("artifact", "state_version")}
+    citation_args = {"reference": snapshot}
     read = json.loads(provider.handle_tool_call("powercontext_get_memory", citation_args))
     retired = json.loads(provider.handle_tool_call("powercontext_retire_memory", citation_args))
 
-    assert search["hits"]
-    assert saved["status"] == "remembered"
-    assert read["text"] == "a memory"
-    assert retired["status"] == "retired"
+    assert search["hits"] == []
+    assert saved["changed"] is True
+    assert read["content"]["text"] == "Use the Hermes standard Provider interface."
+    assert retired["records"][0]["state"] == "forgotten"
     assert [call[0] for call in client.calls] == [
         "search_memory",
         "remember_memory",
@@ -829,6 +1568,81 @@ def test_extended_slash_commands_dispatch_json_operations(provider_and_client):
     assert [call[0] for call in client.calls] == ["request_operation", "request_operation"]
 
 
+def test_handoff_tools_accept_and_forward_advisory_rollover_reasons(provider_and_client):
+    provider, _client = provider_and_client
+    boundary_source = {"name": "content", "source_id": "turn-1"}
+    reasons = ["host_context_budget", "context_quality"]
+    schemas = {schema["name"]: schema["parameters"] for schema in provider.get_tool_schemas()}
+    for operation in ("powercontext_activate_handoff", "powercontext_prepare_handoff"):
+        rollover_schema = schemas[operation]["properties"]["rollover_reasons"]
+        assert rollover_schema == {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": [
+                    "user_requested",
+                    "host_context_budget",
+                    "host_compaction",
+                    "context_quality",
+                    "delegation",
+                    "manual_checkpoint",
+                ],
+            },
+            "maxItems": 6,
+        }
+
+    validate(
+        {
+            "boundary_source": boundary_source,
+            "objective": "Continue in a fresh session.",
+            "rollover_reasons": reasons,
+        },
+        schemas["powercontext_activate_handoff"],
+    )
+    validate(
+        {
+            "objective": "Continue in a fresh session.",
+            "evidence": [{"kind": "source", "source_ref": boundary_source}],
+            "rollover_reasons": reasons,
+        },
+        schemas["powercontext_prepare_handoff"],
+    )
+
+    activated = json.loads(
+        provider.handle_tool_call(
+            "powercontext_activate_handoff",
+            {
+                "boundary_source": boundary_source,
+                "objective": "Continue in a fresh session.",
+                "rollover_reasons": reasons,
+            },
+        )
+    )
+    prepared = json.loads(
+        provider.handle_tool_call(
+            "powercontext_prepare_handoff",
+            {
+                "objective": "Continue in a fresh session.",
+                "evidence": [{"kind": "source", "source_ref": boundary_source}],
+                "rollover_reasons": reasons,
+            },
+        )
+    )
+
+    assert activated["payload"] == {
+        "boundary_source": boundary_source,
+        "objective": "Continue in a fresh session.",
+        "rollover_reasons": reasons,
+        "scope_id": provider._scope_id,
+    }
+    assert prepared["payload"] == {
+        "objective": "Continue in a fresh session.",
+        "evidence": [{"kind": "source", "source_ref": boundary_source}],
+        "rollover_reasons": reasons,
+        "scope_id": provider._scope_id,
+    }
+
+
 def test_slash_commands_parse_unwrapped_citation_json_from_readme(provider_and_client):
     provider, client = provider_and_client
     citation = client.remember_memory(
@@ -836,30 +1650,31 @@ def test_slash_commands_parse_unwrapped_citation_json_from_readme(provider_and_c
         kind="preference",
         text="The user prefers uv.",
         reason="seed test citation",
-    )["entry"]["citation"]
+    )["records"][0]
+    citation = {key: citation[key] for key in ("artifact", "state_version")}
     citation_json = json.dumps(citation)
     client.calls.clear()
 
     fetched = json.loads(provider.handle_slash_command(f"get {citation_json}"))
     revised = json.loads(
         provider.handle_slash_command(
-            f'revise {citation_json} preference "The user prefers rye." "toolchain update"',
+            f'revise {citation_json} preference "The user prefers rye."',
         )
     )
-    retired = json.loads(provider.handle_slash_command(f'retire {citation_json} "no longer current"'))
+    retired = json.loads(provider.handle_slash_command(f"retire {citation_json}"))
 
-    assert fetched["text"] == "a memory"
+    assert fetched["content"]["text"] == "The user prefers uv."
     assert revised == {
         "operation": "revise_memory_entry",
         "payload": {
             "citation": citation,
             "kind": "preference",
             "text": "The user prefers rye.",
-            "reason": "toolchain update",
+            "reason": None,
             "scope_id": provider._scope_id,
         },
     }
-    assert retired["status"] == "retired"
+    assert retired["records"][0]["state"] == "forgotten"
     assert [call[0] for call in client.calls] == [
         "get_memory_entry",
         "request_operation",
@@ -887,6 +1702,46 @@ def test_scope_resolution_uses_session_workspace_and_server_default(tmp_path, he
     assert [key["kind"] for key in client.resolved_binding_keys] == ["session", "workspace"]
     assert all(key["integration"] == "hermes" for key in client.resolved_binding_keys)
     provider.shutdown()
+
+
+def test_a_linked_worktree_resolves_to_its_checkouts_binding_until_it_has_its_own(
+    tmp_path, hermes_modules, monkeypatch
+):
+    provider_module, _cli_module = hermes_modules
+    layout = make_git_layout(tmp_path, monkeypatch)
+    client = FakeClient()
+    client.default_scope_id = "default"
+
+    @contextmanager
+    def provider_in(cwd: Path):
+        provider = provider_module.PowerContextMemoryProvider({}, client_factory=lambda _config: client)
+        provider.initialize("session-1", hermes_home=str(tmp_path / "hermes"), cwd=str(cwd))
+        try:
+            yield provider
+        finally:
+            provider.shutdown()
+
+    def command(cwd: Path, text: str) -> dict[str, Any]:
+        with provider_in(cwd) as provider:
+            return json.loads(provider.handle_slash_command(text))
+
+    # Hermes keys the working directory, so the checkout's binding applies at the same place in the worktree.
+    check_worktree_fallback(
+        checkout=layout.checkout_sub,
+        worktree=layout.worktree_sub,
+        bare_worktree=layout.bare_worktree,
+        resolve=lambda cwd: command(cwd, "scope status")["active_scope_id"],
+        bind=lambda cwd, scope_id: command(cwd, f"scope bind {scope_id}"),
+        clear=lambda cwd: command(cwd, "scope clear"),
+    )
+    with provider_in(layout.worktree_sub):
+        pass
+    # The first workspace key is still the hash of the resolved working directory, so existing bindings keep matching.
+    assert [key["external_id"] for key in client.resolved_binding_keys] == [
+        "session-1",
+        hashlib.sha256(os.fsencode(layout.worktree_sub)).hexdigest(),
+        hashlib.sha256(os.fsencode(layout.checkout_sub)).hexdigest(),
+    ]
 
 
 def test_explicit_scope_precedes_server_bindings(tmp_path, hermes_modules):
@@ -956,20 +1811,25 @@ def test_scope_binding_isolates_queued_background_work(tmp_path, hermes_modules,
     release = threading.Event()
     started = threading.Event()
     old_scope_id = "scp_00000000000000000000000000"
+    capture = client.capture_content
+    prepare = client.prepare_context
 
-    def blocked_prepare(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        scope_id = args[0]
-        query = args[1]
-        client.calls.append(("prepare_context", (scope_id, query), {"max_bytes": kwargs["max_bytes"]}))
-        started.set()
-        release.wait(timeout=2)
+    def scoped_prepare(scope_id: str, query: str, *, max_bytes: int) -> dict[str, Any]:
+        prepare(scope_id, query, max_bytes=max_bytes)
         return {"status": "ready", "content": f"context for {scope_id}"}
 
-    monkeypatch.setattr(client, "prepare_context", blocked_prepare)
+    def blocked_capture(scope_id: str, **kwargs: Any) -> dict[str, Any]:
+        result = capture(scope_id, **kwargs)
+        started.set()
+        release.wait(timeout=2)
+        return result
+
+    monkeypatch.setattr(client, "prepare_context", scoped_prepare)
+    monkeypatch.setattr(client, "capture_content", blocked_capture)
     try:
-        provider.queue_prefetch("same query")
+        provider.sync_turn("old in-flight user", "old assistant")
         assert started.wait(timeout=1)
-        provider.sync_turn("old user", "old assistant")
+        provider.sync_turn("old queued user", "old assistant")
 
         result = json.loads(provider.handle_slash_command("scope bind new:scope"))
         assert result["status"] == "bound"
@@ -978,13 +1838,14 @@ def test_scope_binding_isolates_queued_background_work(tmp_path, hermes_modules,
         provider._config["shutdown_timeout"] = 1.0
         provider._wait_for_background()
 
+        # The in-flight capture keeps its original Scope; the queued one is cancelled by the bind.
         capture_calls = [call for call in client.calls if call[0] == "capture_content"]
-        assert capture_calls == []
+        assert [(call[1][0], "old in-flight user" in call[1][2]) for call in capture_calls] == [(old_scope_id, True)]
 
         recalled = provider.prefetch("same query")
         assert "context for new:scope" in recalled
         prepare_calls = [call for call in client.calls if call[0] == "prepare_context"]
-        assert [call[1][0] for call in prepare_calls] == [old_scope_id, "new:scope"]
+        assert [call[1][0] for call in prepare_calls] == ["new:scope"]
     finally:
         release.set()
         provider.shutdown()
@@ -1266,10 +2127,10 @@ def test_http_client_preserves_domain_error_details(hermes_modules):
     )
 
     with pytest.raises(client_module.PowerContextHTTPError) as caught:
-        client.get_memory_entry("project:test", {"entry_id": "missing"})
+        client.get_memory_entry("project:test", {"family": "atomic-memory", "artifact_id": "am-1", "revision": 1})
 
     assert caught.value.status == 404
-    assert caught.value.path == "/v1/memory/entries/get"
+    assert caught.value.path == "/v1/scopes/project%3Atest/artifacts/atomic-memory/am-1/revisions/1"
     assert caught.value.code == "memory_not_found"
     assert caught.value.server_message == "entry missing"
 
@@ -1296,11 +2157,38 @@ def test_http_client_forwards_authorization_and_preserves_access_denial(hermes_m
     )
 
     with pytest.raises(client_module.PowerContextHTTPError) as caught:
-        client.get_memory_entry("project:test", {"entry_id": "forbidden"})
+        client.get_memory_entry("project:test", {"family": "atomic-memory", "artifact_id": "am-1", "revision": 1})
 
     assert caught.value.status == 403
     assert caught.value.code == "access_denied"
     assert caught.value.server_message == "scope access denied"
+
+
+def test_legacy_memory_citation_is_rejected_before_any_request(hermes_modules, provider_and_client):
+    provider_module, _cli_module = hermes_modules
+    legacy = {
+        "memory_ref": {"family": "memory", "artifact_id": "memory", "revision": 1},
+        "entry_id": "entry-1",
+        "entry_version_id": "entry-1-v1",
+    }
+    client = provider_module.PowerContextClient(
+        "http://powercontext.test:8000",
+        allow_insecure_http=True,
+        transport=lambda _request, _timeout: pytest.fail("Legacy citation must not reach HTTP"),
+    )
+    for call in (
+        lambda: client.get_memory_entry("project:test", legacy),
+        lambda: client.revise_memory_entry("project:test", legacy, kind="decision", text="Read only."),
+        lambda: client.retire_memory_entry("project:test", legacy),
+    ):
+        with pytest.raises(ValueError, match="MemoryCitation is unsupported"):
+            call()
+
+    provider, fake = provider_and_client
+    fake.calls.clear()
+    result = json.loads(provider.handle_tool_call("powercontext_get_memory", {"reference": legacy}))
+    assert "MemoryCitation is unsupported" in result["error"]
+    assert fake.calls == []
 
 
 def test_guidance_references_available_provider_tools_without_a_skill(hermes_modules) -> None:
@@ -1431,11 +2319,7 @@ def test_text_assembly_preserves_content_and_refreshes_prefetch_options(provider
 
     monkeypatch.setattr(client, "prepare_context", prepare)
     monkeypatch.setenv("POWERCONTEXT_HERMES_CONTEXT_ASSEMBLY", "{}")
-    provider.queue_prefetch("same query")
-    provider._wait_for_background()
     assert provider.prefetch("same query").endswith(original)
-    provider.queue_prefetch("same query")
-    provider._wait_for_background()
     monkeypatch.setenv("POWERCONTEXT_HERMES_CONTEXT_ASSEMBLY", '{"sections": []}')
     assert provider.prefetch("same query") == ""
     assert observed[-1]["assembly"] == {"sections": []}
@@ -1487,3 +2371,66 @@ def test_registered_handoff_schema_explains_valid_work_arguments(hermes_modules,
     validate({"source_id": "aurora-boundary", "handoff": handoff}, schema)
     with pytest.raises(ValidationError):
         validate({"source_id": "aurora-boundary", "handoff": {**handoff, **invalid}}, schema)
+
+
+@pytest.mark.parametrize("entrypoint", ["tool", "command"])
+def test_legacy_memory_error_includes_code_and_safe_recovery(provider_and_client, entrypoint):
+    provider, client = provider_and_client
+    from plugins.powercontext.client import PowerContextHTTPError  # ty: ignore[unresolved-import]
+
+    def reject(*args, **kwargs):
+        raise PowerContextHTTPError(
+            422, path="/v1/memory/search", code="legacy_memory_operation_unsupported", message="private-response-marker"
+        )
+
+    client.search_memory = reject
+    result = json.loads(
+        provider.handle_tool_call("powercontext_search_memory", {"query": "deployment"})
+        if entrypoint == "tool"
+        else provider.handle_slash_command("search deployment")
+    )
+    assert result["code"] == "legacy_memory_operation_unsupported"
+    assert "powercontext setup hermes" in result["recovery"]
+    assert "Do not drop collection CAS" in result["recovery"]
+    assert "private-response-marker" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "version, ok", [(None, False), ({"major": 2, "minor": 0}, False), ({"major": 1, "minor": 3}, True)]
+)
+def test_hermes_status_checks_memory_contract_separately_from_health(provider_and_client, version, ok):
+    provider, client = provider_and_client
+    client.get_server_info = lambda: {"feature_contracts": {"memory.explicit": {"version": version}}}
+    result = json.loads(provider.handle_slash_command("status"))
+    assert result["memory_protocol"]["ok"] is ok
+    if not ok:
+        assert "powercontext setup hermes" in result["memory_protocol"]["recovery"]
+
+
+def test_automatic_hermes_memory_write_reports_legacy_protocol_recovery(provider_and_client, caplog):
+    provider, client = provider_and_client
+    from plugins.powercontext.client import PowerContextHTTPError  # ty: ignore[unresolved-import]
+
+    attempts = []
+
+    def reject(*args, **kwargs):
+        attempts.append(args)
+        raise PowerContextHTTPError(
+            422,
+            path="/v1/memory/remember",
+            code="legacy_memory_operation_unsupported",
+            message="private-response-marker",
+        )
+
+    client.remember_memory = reject
+    with caplog.at_level(logging.WARNING, logger="plugins.powercontext.provider"):
+        provider.on_memory_write("add", "user", "The user prefers uv.")
+        provider._wait_for_background()
+    diagnostics = [
+        json.loads(record.message) for record in caplog.records if record.name == "plugins.powercontext.provider"
+    ]
+    assert len(attempts) == 1
+    assert len(diagnostics) == 1
+    assert diagnostics[0]["error_code"] == "legacy_memory_operation_unsupported"
+    assert "powercontext setup hermes" in diagnostics[0]["recovery"]
+    assert "private-response-marker" not in caplog.text

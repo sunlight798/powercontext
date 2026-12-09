@@ -18,13 +18,28 @@ from __future__ import annotations
 
 import os
 import stat
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, cast
 
 DEFINITION_VERSION = 2
 OWNERSHIP_MARKER = "powercontext.personal-server"
+
+
+@dataclass(frozen=True)
+class ServiceTarget:
+    """Exact Server resource identity supplied by a trusted distribution caller."""
+
+    python_executable: str
+    package_version: str
+    isolated_runtime: bool = False
+
+    def __post_init__(self) -> None:
+        if not Path(self.python_executable).is_absolute() or not self.package_version.strip():
+            raise ValueError("a service target requires an absolute executable and package version")  # noqa: TRY003
+        if type(self.isolated_runtime) is not bool:
+            raise TypeError("isolated_runtime must be a boolean")  # noqa: TRY003
 
 
 class SupportState(StrEnum):
@@ -75,13 +90,14 @@ class ProbeState(StrEnum):
 @dataclass(frozen=True)
 class EnvironmentFileIdentity:
     path: str
-    device: int
     inode: int
     size: int
     modified_ns: int
     owner_uid: int
     mode: int
     owner_sid: str | None = None
+    # Equality ignores st_dev; _same_open_file checks replacement within one read.
+    device: int | None = field(default=None, compare=False)
 
     @classmethod
     def from_stat(
@@ -117,16 +133,25 @@ class ServiceDefinition:
     data_dir: str
     env_file: EnvironmentFileIdentity | None = None
     start_on_login: bool = True
+    isolated_runtime: bool = False
+    observability_home: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         payload = asdict(self)
+        if self.observability_home is None:
+            payload.pop("observability_home", None)
         # Omit the default so definitions written before this option was added remain byte-for-byte valid.
         if self.start_on_login:
             payload.pop("start_on_login", None)
+        if not self.isolated_runtime:
+            payload.pop("isolated_runtime", None)
         environment = payload.get("env_file")
-        if isinstance(environment, dict) and environment.get("owner_sid") is None:
-            # POSIX identities do not have a Windows owner SID. Keep their metadata compatible with older files.
-            environment.pop("owner_sid", None)
+        if isinstance(environment, dict):
+            if environment.get("owner_sid") is None:
+                # POSIX identities do not have a Windows owner SID. Keep their metadata compatible with older files.
+                environment.pop("owner_sid", None)
+            if environment.get("device") is None:
+                environment.pop("device", None)
         return payload
 
     @classmethod
@@ -143,7 +168,7 @@ class ServiceDefinition:
             "data_dir",
             "env_file",
         }
-        if set(payload) not in (expected, expected | {"start_on_login"}):
+        if set(payload) - {"start_on_login", "isolated_runtime", "observability_home"} != expected:
             raise ValueError("service definition fields do not match the supported contract")  # noqa: TRY003
         environment = payload["env_file"]
         env_file = None
@@ -153,17 +178,20 @@ class ServiceDefinition:
             environment_payload = cast(dict[str, object], environment)
             env_file = EnvironmentFileIdentity(
                 path=_required_string(environment_payload, "path"),
-                device=_required_int(environment_payload, "device"),
                 inode=_required_int(environment_payload, "inode"),
                 size=_required_int(environment_payload, "size"),
                 modified_ns=_required_int(environment_payload, "modified_ns"),
                 owner_uid=_optional_int(environment_payload, "owner_uid", default=-1),
                 mode=_optional_int(environment_payload, "mode", default=-1),
                 owner_sid=_optional_string(environment_payload, "owner_sid", default=None),
+                device=_optional_nullable_int(environment_payload, "device"),
             )
         start_on_login = payload.get("start_on_login", True)
         if not isinstance(start_on_login, bool):
             raise TypeError("service definition field 'start_on_login' must be a boolean")  # noqa: TRY003
+        isolated_runtime = payload.get("isolated_runtime", False)
+        if type(isolated_runtime) is not bool:
+            raise TypeError("service definition field 'isolated_runtime' must be a boolean")  # noqa: TRY003
         return cls(
             ownership=_required_string(payload, "ownership"),
             definition_version=_required_int(payload, "definition_version"),
@@ -173,6 +201,8 @@ class ServiceDefinition:
             data_dir=_required_string(payload, "data_dir"),
             env_file=env_file,
             start_on_login=start_on_login,
+            isolated_runtime=isolated_runtime,
+            observability_home=_optional_observability_home(payload),
         )
 
     def launcher_arguments(
@@ -183,6 +213,9 @@ class ServiceDefinition:
     ) -> list[str]:
         arguments = [
             self.python_executable,
+            # Managed resource files are immutable and must not import code
+            # from the user's site packages, working directory or PYTHONPATH.
+            *(["-I", "-B"] if self.isolated_runtime else []),
             "-m",
             module,
             "--endpoint",
@@ -190,12 +223,14 @@ class ServiceDefinition:
             "--data-dir",
             self.data_dir,
         ]
+        if self.observability_home is not None:
+            arguments.extend(("--observability-home", self.observability_home))
         if self.env_file is not None:
             arguments.extend(("--env-file", self.env_file.path))
             if include_env_identity:
+                if self.env_file.device is not None:
+                    arguments.extend(("--env-file-device", str(self.env_file.device)))
                 arguments.extend((
-                    "--env-file-device",
-                    str(self.env_file.device),
                     "--env-file-inode",
                     str(self.env_file.inode),
                     "--env-file-size",
@@ -309,6 +344,12 @@ def _optional_int(value: dict[str, object], name: str, *, default: int) -> int:
     return _required_int(value, name)
 
 
+def _optional_nullable_int(value: dict[str, object], name: str) -> int | None:
+    if name not in value or value[name] is None:
+        return None
+    return _required_int(value, name)
+
+
 def _optional_string(value: dict[str, object], name: str, *, default: str | None) -> str | None:
     if name not in value:
         return default
@@ -336,5 +377,13 @@ __all__ = [
     "ServiceDefinition",
     "ServiceError",
     "ServiceStatus",
+    "ServiceTarget",
     "SupportState",
 ]
+
+
+def _optional_observability_home(payload: dict[str, object]) -> str | None:
+    value = payload.get("observability_home")
+    if value is not None and (not isinstance(value, str) or not Path(value).is_absolute()):
+        raise ValueError("service observability home must be an absolute path")  # noqa: TRY003
+    return value

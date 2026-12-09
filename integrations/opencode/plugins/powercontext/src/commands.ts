@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { MEMORY_PROTOCOL_RECOVERY, memoryProtocolCheck } from './memory-compatibility.ts'
 import type { JsonObject, PowerContextClient } from './client.ts'
 import type { ResolvedConfig } from './config.ts'
 import { invokeOperation, type ToolResult } from './invoke.ts'
@@ -56,14 +57,14 @@ async function handleReview(
   signal?: AbortSignal,
 ): Promise<PcCommandResult> {
   const action = tokens[1]
-  if (!action) return call(runtime, scopeId, 'list_artifact_candidates', { status: 'pending' }, signal)
+  if (!action) return call(runtime, scopeId, 'list_candidates', { status: 'pending' }, signal)
   if (action === 'approve') {
     const candidateId = tokens[2]
     const version = Number(tokens[3])
     if (!candidateId || !Number.isInteger(version)) {
       return { kind: 'error', text: 'Usage: /pc review approve <candidate_id> <expected_version>' }
     }
-    return call(runtime, scopeId, 'approve_artifact_candidate', {
+    return call(runtime, scopeId, 'approve_candidate', {
       candidate_id: candidateId,
       expected_version: version,
     }, signal)
@@ -75,7 +76,7 @@ async function handleReview(
     if (!candidateId || !Number.isInteger(version) || !reason) {
       return { kind: 'error', text: 'Usage: /pc review reject <candidate_id> <expected_version> <reason>' }
     }
-    return call(runtime, scopeId, 'reject_artifact_candidate', {
+    return call(runtime, scopeId, 'reject_candidate', {
       candidate_id: candidateId,
       expected_version: version,
       reason,
@@ -91,8 +92,11 @@ async function handleDoctor(
 ): Promise<PcCommandResult> {
   const live = await invokeOperation(runtime.client, 'get_liveness', {}, scopeId, signal)
   const ready = await invokeOperation(runtime.client, 'get_readiness', {}, scopeId, signal)
-  const ok = live.ok && ready.ok
-  return { kind: ok ? 'success' : 'error', text: formatResult({ ok, data: { live, ready } }) }
+  const info = await invokeOperation(runtime.client, 'get_server_info', {}, scopeId, signal)
+  const memory = info.ok ? memoryProtocolCheck((info.data as { feature_contracts?: unknown })?.feature_contracts)
+        : { ...info, recovery: 'Memory compatibility is unverified. Check the discovery endpoint and its permissions. ' + MEMORY_PROTOCOL_RECOVERY }
+  const ok = live.ok && ready.ok && memory.ok
+  return { kind: ok ? 'success' : 'error', text: formatResult({ ok, data: { live, ready, memory } }) }
 }
 
 export async function handlePcCommand(

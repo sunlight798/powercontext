@@ -18,28 +18,36 @@ from pathlib import Path
 
 import pytest
 import yaml
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ValidationError
 
 import powercontext.http as http_models
 from powercontext.http import (
     AcknowledgeHandoffRequest,
     ActivateHandoffRequest,
-    ApproveArtifactCandidateRequest,
-    ArtifactCandidate,
+    ApproveCandidateRequest,
     ArtifactCreated,
     ArtifactReference,
     ArtifactRevision,
+    BootstrapContext,
+    BootstrapContextRequest,
+    BootstrapDeliveryReceipt,
+    Candidate,
     CaptureContentSourceRequest,
     CaptureContentSourceResponse,
+    CaptureWorkingNoteRequest,
     CommitHandoffRequest,
     CommittedHandoff,
     ContinueHandoffRequest,
     CreateArtifactRequest,
+    CreateBuiltinArtifactRequest,
     CreateMemoryArtifactContent,
     CreateMemoryArtifactEntry,
     CreateMemoryArtifactRequest,
+    CreatePluginArtifactRequest,
     CreateSourceRequest,
     CreateWorkContractRequest,
+    EntryChangeOperation,
     ExternalSkillResolution,
     FinalizeHandoffRequest,
     FlushTopicMemoryRequest,
@@ -47,6 +55,7 @@ from powercontext.http import (
     GeneratedCandidateResponse,
     GenerateExperienceRequest,
     GenerateSkillRequest,
+    GetMemoryCapacityRequest,
     GetMemoryEntryRequest,
     GetStatsRequest,
     GetTopicMemoryRequest,
@@ -55,21 +64,24 @@ from powercontext.http import (
     HandoffCurrentWorkRequest,
     HandoffDraft,
     HandoffResolution,
+    HandoffRolloverReason,
     ImportExternalSkillRequest,
     ListArtifactsRequest,
     ListExternalSkillsRequest,
     ListExternalSkillsResponse,
     ListMemoryEntriesRequest,
+    MemoryCapacity,
     PrepareContextRequest,
-    PreparedContext,
+    PrepareContextResult,
     PreparedHandoff,
     PreparedWorkHandoff,
     PrepareHandoffRequest,
     ProposeExperienceRequest,
     ProposeSkillRequest,
+    RecordBootstrapDeliveryRequest,
     RecordTaskOutcomeRequest,
     ResolveExternalSkillRequest,
-    ReviseArtifactCandidateRequest,
+    ReviseCandidateRequest,
     ScanExternalSkillsRequest,
     ScanExternalSkillsResponse,
     ScopedStats,
@@ -84,11 +96,14 @@ from powercontext.http import (
     StatsPeriod,
     WorkSourceReceipt,
 )
+from powercontext.http._generated.models import PreparedContextRerankConfig
 from powercontext.http._generated.operations import (
     ACKNOWLEDGE_HANDOFF,
     ACTIVATE_HANDOFF,
-    APPROVE_ARTIFACT_CANDIDATE,
+    API_VERSION,
+    APPROVE_CANDIDATE,
     CAPTURE_CONTENT_SOURCE,
+    CAPTURE_WORKING_NOTE,
     COMMIT_HANDOFF,
     CONTINUE_HANDOFF,
     CREATE_ARTIFACT,
@@ -104,9 +119,10 @@ from powercontext.http._generated.operations import (
     GENERATE_EXPERIENCE,
     GENERATE_SKILL,
     GET_ARTIFACT,
-    GET_ARTIFACT_CANDIDATE,
     GET_ARTIFACT_REVISION,
+    GET_CANDIDATE,
     GET_EXPERIENCE,
+    GET_MEMORY_CAPACITY,
     GET_MEMORY_ENTRY,
     GET_READINESS,
     GET_SKILL,
@@ -116,13 +132,14 @@ from powercontext.http._generated.operations import (
     GET_TOPIC_MEMORY,
     HANDOFF_CURRENT_WORK,
     IMPORT_EXTERNAL_SKILL,
-    LIST_ARTIFACT_CANDIDATES,
     LIST_ARTIFACTS,
+    LIST_CANDIDATES,
     LIST_EXTERNAL_SKILLS,
     LIST_MANAGED_SKILLS,
     LIST_MEMORY_CHANGES,
     LIST_MEMORY_ENTRIES,
     LIST_REMOTE_SKILL_TARGETS,
+    PREPARE_BOOTSTRAP_CONTEXT,
     PREPARE_CONTEXT,
     PREPARE_HANDOFF,
     PROPOSE_EXPERIENCE,
@@ -131,16 +148,17 @@ from powercontext.http._generated.operations import (
     PUBLISH_ARTIFACT,
     PUBLISH_REMOTE_SKILL,
     RECONCILE_REMOTE_SKILLS,
+    RECORD_BOOTSTRAP_DELIVERY,
     RECORD_REMOTE_SKILL_RECEIPT,
     RECORD_SKILL_USAGE,
     RECORD_TASK_OUTCOME,
-    REJECT_ARTIFACT_CANDIDATE,
+    REJECT_CANDIDATE,
     REMEMBER_MEMORY,
     RENAME_REMOTE_SKILL_TARGET,
     REPLACE_ARTIFACT,
     RESOLVE_EXTERNAL_SKILL,
     RETIRE_MEMORY_ENTRY,
-    REVISE_ARTIFACT_CANDIDATE,
+    REVISE_CANDIDATE,
     REVISE_MEMORY_ENTRY,
     REVOKE_REMOTE_SKILL_TARGET,
     SCAN_EXTERNAL_SKILLS,
@@ -152,11 +170,8 @@ from powercontext.http._generated.operations import (
 )
 from powercontext.server.app import create_app
 from powercontext.server.factory import create_server_app
+from powercontext.server.info import server_info
 from powercontext.server.settings import HandoffReportConfig, ServerSettings
-
-
-def test_http_public_exports_resolve() -> None:
-    assert [name for name in http_models.__all__ if not hasattr(http_models, name)] == []
 
 
 def test_http_star_import_resolves_every_public_export() -> None:
@@ -178,6 +193,47 @@ def test_contract_uses_the_namespaced_request_id_header() -> None:
 
     assert "X-PowerContext-Request-ID" in contract
     assert "X-Request-ID" not in contract
+
+
+def test_server_info_contract_is_observable_and_forward_compatible() -> None:
+    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+
+    assert contract["info"]["version"] == API_VERSION
+    operation = contract["paths"]["/v1/server-info"]["get"]
+    assert operation["operationId"] == "get_server_info"
+    assert operation["x-powercontext-access"] == {
+        "action": "server.observe",
+        "resource": {"type": "server"},
+    }
+    schema = contract["components"]["schemas"]["ServerInfo"]
+    assert schema["required"] == [
+        "schema_version",
+        "product",
+        "server_id",
+        "package_version",
+        "api_contract_version",
+        "feature_contracts",
+    ]
+    assert "additionalProperties" not in schema
+
+
+def test_server_info_feature_contracts_match_openapi_versions_and_membership() -> None:
+    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    expected = {
+        name: {
+            "version": version,
+            "operations": [
+                operation["operationId"]
+                for path_item in contract["paths"].values()
+                for operation in path_item.values()
+                if name in operation.get("x-powercontext-feature-contracts", [])
+            ],
+        }
+        for name, version in contract["x-powercontext-feature-contracts"].items()
+    }
+    assert {
+        name: feature.model_dump() for name, feature in server_info("server-a").feature_contracts.items()
+    } == expected
 
 
 def test_contract_declares_server_and_remote_target_bearer_boundaries() -> None:
@@ -271,15 +327,18 @@ def test_capabilities_report_semantics_without_runtime_tuning_values() -> None:
 
     assert set(properties) == {
         "artifact_dreaming",
+        "artifact_dreaming_operations",
         "source_types",
         "artifact_families",
         "memory_extraction",
+        "extraction",
         "experience_generation",
         "managed_skill_generation",
         "external_skill_registry",
         "handoff_generation",
         "search_modes",
         "context_versions",
+        "context_protection",
         "prompts",
     }
     assert "CapabilityLimit" not in schemas
@@ -293,6 +352,9 @@ def test_capture_operation_declares_its_typed_accepted_exchange() -> None:
     assert CAPTURE_CONTENT_SOURCE.request_type is CaptureContentSourceRequest
     assert CAPTURE_CONTENT_SOURCE.response_type is CaptureContentSourceResponse
     assert CAPTURE_CONTENT_SOURCE.success_status == 202
+    assert CAPTURE_WORKING_NOTE.request_type is CaptureWorkingNoteRequest
+    assert CAPTURE_WORKING_NOTE.response_type is CaptureContentSourceResponse
+    assert CAPTURE_WORKING_NOTE.success_status == 202
 
 
 def test_topic_memory_operations_use_strict_public_shapes_without_retrieval_controls() -> None:
@@ -320,7 +382,8 @@ def test_source_observation_contract_uses_explicit_connector_scope_and_captured_
     request = schemas["SubmitSourceObservationRequest"]
     observation = schemas["SourceObservation"]
 
-    assert set(request["properties"]) == {"scope_id", "observation"}
+    assert set(request["properties"]) == {"scope_id", "observation", "plugin"}
+    assert "plugin" not in request["required"]
     assert request["properties"]["observation"] == {"$ref": "#/components/schemas/SourceObservation"}
     assert observation["properties"]["materialization"]["enum"] == ["captured"]
     assert "ProjectedSource" not in schemas
@@ -465,28 +528,108 @@ def test_access_contract_uses_logical_resources_and_generic_skill_read_access() 
 def test_prepared_context_is_a_generic_typed_operation_outside_the_mcp_memory_tools() -> None:
     assert PREPARE_CONTEXT.path == "/v1/context/prepare"
     assert PREPARE_CONTEXT.request_type is PrepareContextRequest
-    assert PREPARE_CONTEXT.response_type is PreparedContext
+    assert PREPARE_CONTEXT.response_type is PrepareContextResult
     assert PREPARE_CONTEXT.success_status == 200
 
     contract = yaml.safe_load(CONTRACT_PATH.read_text())
     schemas = contract["components"]["schemas"]
-    assert set(schemas["PrepareContextRequest"]["properties"]) == {"scope_id", "query", "max_bytes", "assembly"}
-    assert set(schemas["PreparedContext"]["properties"]) == {"schema", "status", "content", "content_bytes"}
+    assert set(schemas["PrepareContextRequest"]["properties"]) == {
+        "scope_id",
+        "query",
+        "max_bytes",
+        "assembly",
+        "bootstrap_receipt_id",
+        "include_code",
+        "include_reuse",
+        "include_receipt",
+    }
+    assert set(schemas["PreparedContext"]["properties"]) == {
+        "schema",
+        "status",
+        "content",
+        "content_bytes",
+        "receipt",
+    }
+    assert "receipt" not in schemas["PreparedContext"]["required"]
+    assert schemas["PreparedContext"]["properties"]["receipt"]["$ref"] == "#/components/schemas/PreparedContextReceipt"
+    assert schemas["PrepareContextRequest"]["properties"]["include_receipt"]["default"] is False
+    assert "include_receipt" not in schemas["PrepareContextRequest"]["required"]
+    assert schemas["PreparedContextReceipt"]["properties"]["selected"]["maxItems"] == 32
+    assert schemas["PreparedContextReceipt"]["properties"]["retrieval"]["$ref"] == (
+        "#/components/schemas/PreparedContextRetrieval"
+    )
+    rerank_config = schemas["PreparedContextRerankConfig"]["properties"]
+    assert rerank_config["effective_settings"]["additionalProperties"]["anyOf"] == [
+        {"type": "string"},
+        {"type": "integer"},
+        {"type": "number"},
+        {"type": "boolean"},
+    ]
+    assert rerank_config["timeout_seconds"] == {
+        "type": "number",
+        "minimum": 0,
+        "exclusiveMinimum": True,
+    }
+    assert schemas["PrepareContextRequest"]["properties"]["include_reuse"]["default"] is False
+    assert schemas["PrepareContextResult"]["discriminator"]["propertyName"] == "schema"
     assert not {"memory", "mode", "selection"} & set(schemas["PreparedContext"]["properties"])
+
+
+def test_prepared_context_rerank_timeout_uses_openapi_30_exclusive_minimum() -> None:
+    values = {
+        "config_id": f"sha256:{'a' * 64}",
+        "policy_id": "test",
+        "model": None,
+        "effective_settings": {"max_tokens": 512, "temperature": 0.0},
+        "max_requests": 1,
+        "config_digest": f"sha256:{'b' * 64}",
+        "prompt": None,
+        "non_deterministic": False,
+    }
+
+    config = PreparedContextRerankConfig.model_validate({**values, "timeout_seconds": 0.5})
+    assert config.timeout_seconds == 0.5
+    assert config.effective_settings == {"max_tokens": 512, "temperature": 0.0}
+    with pytest.raises(ValidationError):
+        PreparedContextRerankConfig.model_validate({**values, "timeout_seconds": 0.0})
+
+
+def test_bootstrap_context_has_typed_prepare_and_delivery_operations() -> None:
+    assert PREPARE_BOOTSTRAP_CONTEXT.path == "/v1/context/bootstrap"
+    assert PREPARE_BOOTSTRAP_CONTEXT.request_type is BootstrapContextRequest
+    assert PREPARE_BOOTSTRAP_CONTEXT.response_type is BootstrapContext
+    assert PREPARE_BOOTSTRAP_CONTEXT.success_status == 200
+    assert RECORD_BOOTSTRAP_DELIVERY.path == "/v1/context/bootstrap/receipts"
+    assert RECORD_BOOTSTRAP_DELIVERY.request_type is RecordBootstrapDeliveryRequest
+    assert RECORD_BOOTSTRAP_DELIVERY.response_type is BootstrapDeliveryReceipt
+
+    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    schemas = contract["components"]["schemas"]
+    assert schemas["BootstrapContextRequest"]["properties"]["enabled"]["default"] is False
+    assert schemas["BootstrapContextRequest"]["properties"]["max_bytes"]["maximum"] == 8192
+    assert schemas["BootstrapContext"]["properties"]["items"]["maxItems"] == 7
+    assert schemas["BootstrapContextLifecycle"]["enum"] == [
+        "startup",
+        "resume",
+        "clear",
+        "compact",
+        "restore",
+        "fork",
+    ]
 
 
 def test_experience_skill_and_review_operations_are_typed_and_family_routed() -> None:
     review_operations = (
-        LIST_ARTIFACT_CANDIDATES,
-        GET_ARTIFACT_CANDIDATE,
-        APPROVE_ARTIFACT_CANDIDATE,
-        REJECT_ARTIFACT_CANDIDATE,
-        REVISE_ARTIFACT_CANDIDATE,
+        LIST_CANDIDATES,
+        GET_CANDIDATE,
+        APPROVE_CANDIDATE,
+        REJECT_CANDIDATE,
+        REVISE_CANDIDATE,
     )
 
     assert PROPOSE_EXPERIENCE.path == "/v1/experience/propose"
     assert PROPOSE_EXPERIENCE.request_type is ProposeExperienceRequest
-    assert PROPOSE_EXPERIENCE.response_type is ArtifactCandidate
+    assert PROPOSE_EXPERIENCE.response_type is Candidate
     assert PROPOSE_EXPERIENCE.success_status == 201
     assert GENERATE_EXPERIENCE.path == "/v1/experience/generate"
     assert GENERATE_EXPERIENCE.request_type is GenerateExperienceRequest
@@ -495,15 +638,15 @@ def test_experience_skill_and_review_operations_are_typed_and_family_routed() ->
     assert GET_EXPERIENCE.path == "/v1/experience/get"
     assert PROPOSE_SKILL.path == "/v1/skill/propose"
     assert PROPOSE_SKILL.request_type is ProposeSkillRequest
-    assert PROPOSE_SKILL.response_type is ArtifactCandidate
+    assert PROPOSE_SKILL.response_type is Candidate
     assert PROPOSE_SKILL.success_status == 201
     assert GENERATE_SKILL.path == "/v1/skill/generate"
     assert GENERATE_SKILL.request_type is GenerateSkillRequest
     assert GENERATE_SKILL.response_type is GeneratedCandidateResponse
     assert GENERATE_SKILL.success_status == 200
     assert GET_SKILL.path == "/v1/skill/get"
-    assert all(operation.path.startswith("/v1/artifact-candidates/") for operation in review_operations)
-    assert APPROVE_ARTIFACT_CANDIDATE.request_type is ApproveArtifactCandidateRequest
+    assert all(operation.path.startswith("/v1/candidates/") for operation in review_operations)
+    assert APPROVE_CANDIDATE.request_type is ApproveCandidateRequest
 
     contract = yaml.safe_load(CONTRACT_PATH.read_text())
     schemas = contract["components"]["schemas"]
@@ -519,19 +662,19 @@ def test_experience_skill_and_review_operations_are_typed_and_family_routed() ->
         "metadata",
         "allowed_tools",
     }
-    assert schemas["ListArtifactCandidatesRequest"]["properties"]["limit"] == {
+    assert schemas["ListCandidatesRequest"]["properties"]["limit"] == {
         "type": "integer",
         "minimum": 1,
         "maximum": 100,
         "default": 50,
     }
     for schema_name in (
-        "ArtifactCandidate",
+        "Candidate",
         "ProposeExperienceRequest",
         "GenerateExperienceRequest",
         "ProposeSkillRequest",
         "GenerateSkillRequest",
-        "ReviseArtifactCandidateRequest",
+        "ReviseCandidateRequest",
     ):
         properties = schemas[schema_name]["properties"]
         assert properties["source_refs"]["maxItems"] == 32
@@ -622,7 +765,7 @@ def test_candidate_transport_rejects_combined_evidence_over_limit() -> None:
     with pytest.raises(ValidationError, match="together must not exceed 32"):
         ProposeExperienceRequest.model_validate(over_limit)
     with pytest.raises(ValidationError, match="together must not exceed 32"):
-        ReviseArtifactCandidateRequest.model_validate({
+        ReviseCandidateRequest.model_validate({
             **over_limit,
             "candidate_id": "cand-1",
             "expected_version": 1,
@@ -652,6 +795,29 @@ def test_handoff_operations_expose_the_complete_explicit_lifecycle() -> None:
     assert CONTINUE_HANDOFF.response_type is HandoffResolution
 
 
+def test_handoff_prepare_and_activation_accept_advisory_rollover_reasons() -> None:
+    citation = {
+        "kind": "source",
+        "source_ref": {"name": "content", "source_id": "turn-1"},
+    }
+
+    prepare = PrepareHandoffRequest.model_validate({
+        "scope_id": "project",
+        "objective": "Continue the current work in a fresh session.",
+        "rollover_reasons": ["user_requested", "context_quality"],
+        "evidence": [citation],
+    })
+    activation = ActivateHandoffRequest.model_validate({
+        "scope_id": "project",
+        "boundary_source": citation["source_ref"],
+        "objective": "Continue the current work in a fresh session.",
+        "rollover_reasons": ["host_context_budget"],
+    })
+
+    assert prepare.rollover_reasons == [HandoffRolloverReason.USER_REQUESTED, HandoffRolloverReason.CONTEXT_QUALITY]
+    assert activation.rollover_reasons == [HandoffRolloverReason.HOST_CONTEXT_BUDGET]
+
+
 def test_work_operations_expose_the_high_level_continuity_loop() -> None:
     operations = (
         CREATE_WORK_CONTRACT,
@@ -679,18 +845,19 @@ def test_source_reference_keeps_name_as_the_source_type() -> None:
     contract = yaml.safe_load(CONTRACT_PATH.read_text())
     properties = contract["components"]["schemas"]["SourceReference"]["properties"]
 
-    assert set(properties) == {"name", "source_id"}
+    assert set(properties) == {"name", "source_id", "locator"}
 
 
-def test_memory_transport_has_one_reference_shape_and_nested_citations() -> None:
+def test_memory_transport_has_no_legacy_citation_shape() -> None:
     contract = yaml.safe_load(CONTRACT_PATH.read_text())
     schemas = contract["components"]["schemas"]
 
-    assert "MemoryReference" not in schemas
-    assert schemas["MemoryCitation"]["properties"]["memory_ref"] == {"$ref": "#/components/schemas/ArtifactReference"}
+    assert not {"MemoryReference", "MemoryCitation", "HandoffMemoryCitation"} & set(schemas)
+    assert "memory_citations" not in CONTRACT_PATH.read_text()
     for name in ("GetMemoryEntryRequest", "ReviseMemoryEntryRequest", "RetireMemoryEntryRequest"):
         properties = schemas[name]["properties"]
-        assert properties["citation"] == {"$ref": "#/components/schemas/MemoryCitation"}
+        # The Server rejects an exact legacy citation as unsupported instead of decoding it.
+        assert properties["citation"]["type"] == "object" and "properties" not in properties["citation"]
         assert "memory_id" not in properties
         assert "expected_revision" not in properties
 
@@ -719,11 +886,8 @@ def test_entry_list_hides_inactive_entries_unless_explicitly_requested() -> None
             GetMemoryEntryRequest,
             {
                 "scope_id": "scope",
-                "citation": {
-                    "memory_ref": {"family": "memory", "artifact_id": "memory-1", "revision": 1},
-                    "entry_id": "记忆",
-                    "entry_version_id": "version-1",
-                },
+                "citation": {"entry_id": "记忆"},
+                "target": {"type": "memory_entry", "family": "memory", "artifact_id": "memory-1", "entry_id": "记忆"},
             },
         ),
     ],
@@ -741,6 +905,11 @@ def test_base_access_contract_includes_revision_history_and_tags() -> None:
     paths = contract["paths"]
 
     expected_operations = {
+        ("/v1/scopes/{scope_id}/artifacts/{family}/search", "post"): "search_artifacts",
+        ("/v1/scopes/{scope_id}/artifacts/{family}/merges", "post"): "merge_artifacts",
+        ("/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/governance", "get"): "get_artifact_governance",
+        ("/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/forget", "post"): "forget_artifact",
+        ("/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/restorations", "post"): "restore_artifact",
         ("/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/tags", "get"): "get_artifact_tags",
         ("/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/tags", "put"): "replace_artifact_tags",
         (
@@ -755,10 +924,17 @@ def test_base_access_contract_includes_revision_history_and_tags() -> None:
         ("/v1/scopes/{scope_id}/sources", "get"): "list_sources",
         ("/v1/scopes/{scope_id}/sources/{source_type}/{source_id}", "get"): "get_source",
         ("/v1/scopes/{scope_id}/artifacts", "post"): "create_artifact",
+        ("/v1/scopes/{scope_id}/artifact-handles/{family}/{key}", "get"): "resolve_artifact_handle",
+        ("/v1/scopes/{scope_id}/artifact-handles/{family}/{key}", "put"): "bind_artifact_handle",
         ("/v1/scopes/{scope_id}/artifacts/{family}", "get"): "list_artifacts",
         ("/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}", "get"): "get_artifact",
         ("/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}", "put"): "replace_artifact",
+        (
+            "/v1/scopes/{scope_id}/artifacts/atomic-memory/{artifact_id}/state",
+            "get",
+        ): "get_atomic_memory_state",
         ("/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/revisions", "get"): "list_artifact_revisions",
+        ("/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/rendering", "get"): "get_artifact_rendering",
         (
             "/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/revisions/{revision}",
             "get",
@@ -767,15 +943,53 @@ def test_base_access_contract_includes_revision_history_and_tags() -> None:
     actual_operations = {
         (path, method): operation["operationId"]
         for path, path_item in paths.items()
-        if path.startswith("/v1/scopes/{scope_id}/sources") or path.startswith("/v1/scopes/{scope_id}/artifacts")
+        if path.startswith("/v1/scopes/{scope_id}/sources")
+        or path.startswith("/v1/scopes/{scope_id}/artifacts")
+        or path.startswith("/v1/scopes/{scope_id}/artifact-handles")
         for method, operation in path_item.items()
     }
     assert actual_operations == expected_operations
     assert not any(
-        operation_id in {"search_sources", "search_artifacts", "delete_artifact", "list_scopes"}
+        operation_id in {"search_sources", "delete_artifact", "list_scopes"}
         for operation_id in actual_operations.values()
     )
     assert not any("search-results" in path for path in paths)
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("get", "/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/tags"),
+        ("put", "/v1/scopes/{scope_id}/artifacts/{family}/{artifact_id}/tags"),
+        ("post", "/v1/scopes/{scope_id}/artifact-tags/query"),
+        ("get", "/v1/scopes/{scope_id}/artifacts/atomic-memory/{artifact_id}/state"),
+        ("get", "/v1/scopes/{scope_id}/artifacts/memory/{artifact_id}/entries/{entry_id}/tags"),
+        ("put", "/v1/scopes/{scope_id}/artifacts/memory/{artifact_id}/entries/{entry_id}/tags"),
+    ],
+)
+def test_tag_and_state_scope_contract_rejects_blank_ids(method: str, path: str) -> None:
+    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    schema = next(
+        parameter["schema"]
+        for parameter in contract["paths"][path][method]["parameters"]
+        if parameter["in"] == "path" and parameter["name"] == "scope_id"
+    )
+    validator = Draft202012Validator(schema)
+    for scope_id in ("s", " scope-a ", "s" * 256):
+        assert validator.is_valid(scope_id)
+    for scope_id in ("", " ", "　", "s" * 257):
+        assert not validator.is_valid(scope_id), repr(scope_id)
+
+
+def test_readiness_503_contract_declares_dependency_failure_and_http_overload() -> None:
+    contract = yaml.safe_load(CONTRACT_PATH.read_text())
+    response = contract["paths"]["/health/ready"]["get"]["responses"]["503"]
+    schema = response["content"]["application/json"]["schema"]
+    assert {variant["$ref"] for variant in schema["oneOf"]} == {
+        "#/components/schemas/ReadinessResponse",
+        "#/components/schemas/ErrorResponse",
+    }
+    assert "Retry-After" in response["headers"]
 
 
 def test_scope_pagination_declares_cursor_failures() -> None:
@@ -793,38 +1007,49 @@ def test_base_access_create_requests_leave_identity_generation_to_the_server() -
     source = schemas["CreateSourceRequest"]
     assert source["required"] == ["content"]
     assert set(source["properties"]) == {"source_type", "content"}
-    assert source["properties"]["source_type"]["enum"] == ["content"]
+    assert source["properties"]["source_type"]["pattern"] == "^[a-z][a-z0-9._-]*$"
+    assert schemas["SourceType"]["enum"] == ["content"]
     assert source["properties"]["source_type"]["default"] == "content"
 
-    artifact = schemas["CreateArtifactRequest"]
-    assert len(artifact["oneOf"]) == 7
+    assert schemas["CreateArtifactRequest"]["anyOf"] == [
+        {"$ref": "#/components/schemas/CreateBuiltinArtifactRequest"},
+        {"$ref": "#/components/schemas/CreatePluginArtifactRequest"},
+    ]
+    artifact = schemas["CreateBuiltinArtifactRequest"]
+    assert len(artifact["oneOf"]) == 8
+    assert {"$ref": "#/components/schemas/CreateAtomicMemoryArtifactRequest"} in artifact["oneOf"]
     assert artifact["discriminator"]["propertyName"] == "family"
     prompt_request = schemas["CreatePromptArtifactRequest"]
     assert prompt_request["required"] == ["family", "prompt_key", "content"]
     assert set(prompt_request["properties"]) == {"family", "prompt_key", "content"}
     for name in (
+        "CreateAtomicMemoryArtifactRequest",
         "CreateMemoryArtifactRequest",
         "CreateExperienceArtifactRequest",
         "CreateSkillArtifactRequest",
         "CreateHandoffArtifactRequest",
+        "CreatePluginArtifactRequest",
     ):
         family_request = schemas[name]
         assert family_request["required"] == ["family", "content"]
         assert set(family_request["properties"]) == {"family", "content"}
         assert not {"scope_id", "source_id", "artifact_id"} & set(family_request["properties"])
 
-    assert CreateSourceRequest(content="evidence").source_type is SourceType.CONTENT
-    assert (
-        CreateArtifactRequest(
+    assert CreateSourceRequest(content="evidence").source_type == SourceType.CONTENT
+    memory_request = CreateArtifactRequest(
+        root=CreateBuiltinArtifactRequest(
             root=CreateMemoryArtifactRequest(
                 family="memory",
                 content=CreateMemoryArtifactContent(
                     entries=[CreateMemoryArtifactEntry(kind="preference", text="Use Chinese")]
                 ),
             )
-        ).root.family
-        == "memory"
-    )
+        )
+    ).root
+    assert isinstance(memory_request, CreateBuiltinArtifactRequest)
+    assert memory_request.root.family == "memory"
+    plugin_request = CreateArtifactRequest.model_validate({"family": "document", "content": {"title": "x"}})
+    assert isinstance(plugin_request.root, CreatePluginArtifactRequest)
     memory_entry = schemas["CreateMemoryArtifactEntry"]["properties"]
     assert memory_entry["kind"]["minLength"] == 1
     assert memory_entry["kind"]["maxLength"] == 128
@@ -840,6 +1065,8 @@ def test_base_access_create_requests_leave_identity_generation_to_the_server() -
         (CreateSourceRequest, {"scope_id": "scope", "content": "evidence"}),
         (CreateSourceRequest, {"source_id": "source", "content": "evidence"}),
         (CreateArtifactRequest, {"artifact_id": "artifact", "family": "memory", "content": {}}),
+        # A built-in family name never falls through to the plugin branch.
+        (CreateArtifactRequest, {"family": "memory", "content": {"title": "x"}}),
     ):
         with pytest.raises(ValidationError):
             model.model_validate(payload)
@@ -872,7 +1099,8 @@ def test_standard_artifact_reads_share_topic_memory_family_and_display_metadata(
     for path in read_paths:
         family = next(parameter for parameter in paths[path]["get"]["parameters"] if parameter["name"] == "family")
         assert family["schema"] == {"$ref": "#/components/schemas/ArtifactReadFamily"}
-    assert "topic-memory" in contract["components"]["schemas"]["ArtifactReadFamily"]["enum"]
+    http_models.ArtifactReadFamily.model_validate("topic-memory")
+    http_models.ArtifactReadFamily.model_validate("incident-report")
     assert "topic-memory" in contract["components"]["schemas"]["BaseArtifactFamily"]["enum"]
     item = http_models.ArtifactCollectionItem.model_validate({
         "scope_id": "scope-a",
@@ -887,17 +1115,36 @@ def test_standard_artifact_reads_share_topic_memory_family_and_display_metadata(
         "published_at": "2026-09-10T00:00:00Z",
         "source_count": 2,
     })
-    assert item.family.value == "topic-memory"
+    assert item.family == "topic-memory"
     assert item.title == "A topic"
     assert item.source_count == 2
+
+
+@pytest.mark.parametrize("model", [http_models.ArtifactCollectionItem, ArtifactRevision])
+@pytest.mark.parametrize("family", ["atomic-memory", "incident-report"])
+def test_artifact_read_family_remains_a_string_with_contract_validation(model, family):
+    value = {
+        "scope_id": "scope",
+        "family": family,
+        "artifact_id": "artifact",
+        "revision": 1,
+        "content": {},
+        "sources": [],
+        "artifacts": [],
+        "content_digest": f"sha256:{'0' * 64}",
+    }
+    assert model.model_validate(value).family == family
+    for invalid in ("", "INVALID", "x" * 129, 123):
+        with pytest.raises(ValidationError):
+            model.model_validate({**value, "family": invalid})
 
 
 def test_base_access_uses_a_dedicated_source_type_reference() -> None:
     contract = yaml.safe_load(CONTRACT_PATH.read_text())
     schemas = contract["components"]["schemas"]
 
-    assert set(schemas["SourceReference"]["properties"]) == {"name", "source_id"}
-    assert set(schemas["SourceTypeReference"]["properties"]) == {"source_type", "source_id"}
+    assert set(schemas["SourceReference"]["properties"]) == {"name", "source_id", "locator"}
+    assert set(schemas["SourceTypeReference"]["properties"]) == {"source_type", "source_id", "locator"}
     assert schemas["SourcePage"]["required"] == ["items", "next_cursor"]
     assert schemas["SourcePage"]["properties"]["items"]["items"] == {"$ref": "#/components/schemas/SourceRecord"}
     for schema_name in ("ArtifactCreated", "ArtifactRevision", "ArtifactCollectionItem"):
@@ -968,3 +1215,27 @@ def test_server_publishes_the_canonical_openapi_schema() -> None:
         create_server_app(settings=ServerSettings(handoff_report=HandoffReportConfig(enabled=True))).openapi()
         == contract
     )
+
+
+def test_memory_capacity_contract_and_compact_change_are_public():
+    assert GET_MEMORY_CAPACITY.path == "/v1/memory/capacity"
+    assert GET_MEMORY_CAPACITY.request_type is GetMemoryCapacityRequest
+    assert GET_MEMORY_CAPACITY.response_type is MemoryCapacity
+    assert GET_MEMORY_CAPACITY.access is not None
+    assert LIST_MEMORY_ENTRIES.access is not None
+    assert GET_MEMORY_CAPACITY.access.resolver == "atomic_memory_domain_access"
+    assert LIST_MEMORY_ENTRIES.access.action == "scope.read"
+    assert EntryChangeOperation.COMPACT.value == "compact"
+    with pytest.raises(ValidationError):
+        GetMemoryCapacityRequest.model_validate({"scope_id": "scope", "budget": {}})
+
+
+def test_gateway_lifecycle_error_keeps_stop_decision_separate_from_sending_facts() -> None:
+    from powercontext.http import GatewayLifecycleError
+
+    response = GatewayLifecycleError.model_validate({"decision": "request_cancelled", "model_send": "possibly_sent"})
+    assert response.model_dump(mode="json") == {"decision": "request_cancelled", "model_send": "possibly_sent"}
+    with pytest.raises(ValidationError):
+        GatewayLifecycleError.model_validate({"decision": "allow", "model_send": "no_send"})
+    with pytest.raises(ValidationError):
+        GatewayLifecycleError.model_validate({"decision": "deadline_exceeded"})

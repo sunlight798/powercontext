@@ -25,6 +25,15 @@ authentication is enabled so it can render the reference; requests made from it 
 browser setup that injects it, or download `/openapi.json` with an authenticated command. Never put the token in the
 URL.
 
+## Connection identity without readiness probes
+
+`GET /v1/connection/identity` returns `server_id`, `authentication` (`disabled` or `authenticated`),
+`access_mode` and a nullable `principal`. It uses normal request authentication and `access.self`, without
+requiring `server.observe` or invoking model/provider readiness. Explicit anonymous identity requires both
+authentication and Access enforcement to be disabled. A 401, 403 or 503 is never evidence of anonymous mode.
+The result grants no resource permissions and does not attest the remote binary. The Python client exposes
+`get_connection_identity()`. Readiness remains the separately requested `/health/ready` diagnostic.
+
 ## Authenticate requests
 
 Authentication is disabled for the default loopback-only installation. When the operator enables it, include this
@@ -74,8 +83,9 @@ curl --fail \
   "$POWERCONTEXT_URL/v1/memory/remember"
 ```
 
-The response contains an exact citation. Keep that citation when a later request must revise, retire, or read that
-specific immutable revision.
+The response's `records` contain independent memories with an `artifact` reference, content, state, and `state_version`.
+Read history by exact ArtifactRef, edit through the generic Artifact API with its content ETag, and use Atomic Memory
+operations to forget or restore. See [Atomic Memory](../workflows/atomic-memory.md) for complete examples.
 
 Search active entries in the same scope:
 
@@ -95,9 +105,9 @@ curl --fail \
 ## Scope-owned operational Prompts
 
 Operational Prompts use `family=prompt` and the same Scope access boundary as other Artifacts. Under enforced Access,
-creation and demonstration generation require `scope.contribute`; reading a head, exact revision, or revision history
-requires `artifact.read`; replacing a Prompt requires `artifact.write`. Scope read roles inherit Prompt read/use access,
-and the creator owns the logical Prompt. Direct Prompt sharing has no grantable roles.
+creation, replacement, switching to Auto, demonstration generation, and restoration all require `scope.admin`; reading a
+head, exact revision, or revision history requires `artifact.read`. Scope read roles inherit Prompt read/use access.
+Direct Prompt sharing has no grantable roles.
 
 `GET /v1/scopes/{scope_id}/prompts/{prompt_key}` reads the current configuration without saving a revision or calling
 an inference provider. It requires `scope.read` and, when a saved Prompt exists, `artifact.read`. The response includes:
@@ -114,8 +124,15 @@ Disabled operations remain readable. Externally injected components return null 
 they manage their own prompts. The read response is not a Prompt write payload: saving Auto still uses empty
 `instructions` and `demonstrations` in `powercontext.prompt.v1` content.
 
-The `/prompts` page shows Auto instructions read-only. Switching to Custom starts from those defaults and preserves
-unsaved custom instructions and demonstrations when toggling modes. The deployed default remains available for comparison.
+The `/dashboard/prompts` page shows all configured Prompts. For `profile.generate`, it also provides an editor
+accessible from **Profile → Generation prompt**: select a Scope, view Auto/Custom mode, effective instructions,
+built-in defaults, capability status, and any saved revision; switch to Custom starting from built-in defaults;
+save a new Revision without calling inference, enabling generation, or reprocessing Sources. Creation conflicts
+(`409`) and revision conflicts (`412`) preserve the draft and target the latest revision ETag for reconciliation. Write
+access requires current `scope.admin` in enforced mode; `disabled` mode allows reads and writes without
+enforcement. The editor allows saving Custom instructions only when the `profile.generate` capability is `supported`;
+a `disabled` capability stays readable without Custom writes, while existing Custom configurations can still return to Auto. Externally managed
+Prompts without instructions are shown as unavailable. Other Prompt keys remain read-only in the Dashboard.
 
 Use `GET /v1/scopes/{scope_id}/artifacts/prompt/{prompt_key}/revisions` to list immutable history and
 `POST /v1/scopes/{scope_id}/prompts/{prompt_key}/demonstrations` to generate editable suggestions. Suggestions are not
@@ -162,8 +179,9 @@ available to Server administrators through `/v1/access/audit/list`. When authent
 each audit event keeps the effective `principal` and the trusted `actor` as separate opaque identities.
 
 The Access wire contract has only three Resource Kinds: `server`, `scope`, and `artifact`. An Artifact Resource uses
-the logical identity `{family, artifact_id}` and deliberately contains no Revision. Memory can narrow a grant with a
-`memory_entry` selector containing only `entry_id`. Unknown Families, `prompt` when no Prompt lifecycle is implemented,
+the logical identity `{family, artifact_id}` and deliberately contains no Revision. Each Atomic Memory has its own
+Artifact authority without an entry selector. Legacy `memory_entry` selectors identify old entries; offline migration
+retargets their valid grants to the corresponding Atomic Memory. Unknown Families, `prompt` when no Prompt lifecycle is implemented,
 and mismatched selectors or roles never create a Binding. `/v1/access/me` reports the current mode, Provider
 capabilities, and each Artifact Family's enabled state.
 
@@ -173,7 +191,7 @@ target Scope. Consequently, one logical sharing grant covers earlier and later s
 publication still records the exact copied Revision and its provenance. Host-local projection remains an
 operational surface protected by the corresponding Scope and Artifact checks.
 
-Prompt publication returns `422 / artifact_publication_unsupported` without creating a target Artifact. To configure
+Atomic Memory does not support cross-Scope publication. Prompt publication returns `422 / artifact_publication_unsupported` without creating a target Artifact. To configure
 a Prompt in another Scope, use `POST /v1/scopes/{scope_id}/artifacts` with `family=prompt` and a registered `prompt_key`,
 or update it through `PUT /v1/scopes/{scope_id}/artifacts/prompt/{prompt_key}` with `If-Match`. These operations preserve
 the fixed Prompt identity and validate its content.
@@ -197,15 +215,21 @@ use the same policy enforcement point; MCP tool visibility is not permission.
 | --- | --- | --- |
 | Health and capabilities | `/health/*`, `/v1/capabilities` | Probe the deployment and discover enabled runtime behavior |
 | Access Control | `/v1/access/*` | Inspect identity, check decisions, and administer roles, Bindings, and audit events |
-| Source and context | `/v1/sources/content`, `/v1/context/prepare` | Capture evidence and prepare bounded context |
+| Source and context | `/v1/sources/content`, `/v1/sources/content/batch`, `/v1/scopes/{scope_id}/subject-sources`, `/v1/context/prepare` | Capture evidence, write Sources to business and subject Scopes, and prepare bounded context |
 | Work continuity | `/v1/work/*` | Create work contracts, prepare or acknowledge Handoffs, and record outcomes |
 | Low-level Handoff | `/v1/handoff/*` | Activate, prepare, finalize, commit, or continue a Handoff |
-| Memory | `/v1/memory/*` | Flush, remember, search, list, get, revise, retire, and inspect changes |
+| Atomic Memory | `/v1/atomic-memory/*`, `/v1/scopes/{scope_id}/artifacts/*` (`family=atomic-memory`) | Search, list, inspect state, merge, forget, and restore; create, read, and revise content and inspect history |
+| Memory compatibility | `/v1/memory/*` | Flush, remember, search, list, and legacy identity reads; legacy collection mutations return an explicit unsupported error |
+| Topic Memory | `/v1/topic-memory/*`, `/v1/scopes/{scope_id}/artifacts/*` (`family=topic-memory`) | Request background processing, search, and expand topics; create, read, and revise content and inspect history |
+| Profile | `/v1/profile/*`, `/v1/scopes/{scope_id}/profile-policy`, `/v1/scopes/{scope_id}/artifacts/*` (`family=profile`) | Process Profile generation, configure generation policy, read and write Profiles, and inspect history |
 | Experience and Skill | `/v1/experience/*`, `/v1/skill/*`, `/v1/skills/*` | Propose, review, package, govern, distribute, and read managed Skill revisions |
-| Review | `/v1/artifact-candidates/*` | List, inspect, revise, approve, or reject pending Candidates |
+| Review | `/v1/candidates/*` | List, inspect, revise, approve, or reject pending Candidates |
 | External Skills | `/v1/external-skills/*` | Scan configured targets and resolve or import packages |
 | Handoff Reports | `/v1/handoff-reports/*` | Generate a read-only report for a Scope selection |
 | Statistics | `/v1/stats` | Read scoped usage statistics |
+
+Create an Artifact with `POST /v1/scopes/{scope_id}/artifacts`, specifying `family` in the request body.
+Profile candidate review uses `/v1/candidates/*`.
 
 The OpenAPI contract defines the complete path list, schemas, limits, and status codes. The higher-level workflow and
 Python examples are in [Interfaces](interfaces.md).
@@ -224,6 +248,16 @@ Errors use one JSON envelope:
 }
 ```
 
+For `invalid_request`, `details` may contain `{"reason": "<stable-code>"}` when a route rejected a known
+request-level condition. The reason is a fixed lowercase identifier such as `context-binding-required`; it never
+echoes request content. The Gateway uses this code to report a non-retryable rejection.
+
+Atomic Memory text is limited to 8192 UTF-8 bytes; oversized content returns HTTP `422`.
+Legacy citation reads and mutations and collection revision preconditions return `legacy_memory_operation_unsupported`.
+Do not retry by silently discarding a precondition. Content edits return `428` for a missing `If-Match` or `412`
+for a stale ETag; merge and lifecycle state conflicts return `409`. See [Atomic Memory](../workflows/atomic-memory.md)
+for error handling and replacement operations.
+
 Common statuses are:
 
 | Status | Meaning |
@@ -237,6 +271,5 @@ Common statuses are:
 | `503` | A required Runtime binding or dependency is unavailable |
 | `500` | The Server failed without exposing internal details |
 
-Every response includes `X-PowerContext-Request-ID`; record it when diagnosing a failed call. Preserve exact citations
-for Memory revision and retirement. Candidate review writes require the current `expected_version`; after a `409`, read
+Every response includes `X-PowerContext-Request-ID`; record it when diagnosing a failed call. Keep the content ETag for Memory edits, and the exact ArtifactRef and state_version for forgetting. Candidate review writes require the current `expected_version`; after a `409`, read
 the Candidate again before deciding whether to retry.

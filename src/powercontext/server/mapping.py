@@ -16,11 +16,20 @@
 
 from __future__ import annotations
 
+import json
+import logging
+from collections.abc import Sequence
 from typing import Any
 
 from pydantic import ValidationError
 
+from powercontext._logging import log_safely
 from powercontext.artifacts import ArtifactRef
+from powercontext.artifacts.search import ArtifactSearchOutcome
+from powercontext.builtin.artifacts.atomic_memory.models import (
+    AtomicMemoryContent as RuntimeAtomicMemoryContent,
+)
+from powercontext.builtin.artifacts.atomic_memory.models import AtomicMemoryMutationResult
 from powercontext.builtin.artifacts.experience import (
     Experience,
     ExperienceContent,
@@ -35,6 +44,7 @@ from powercontext.builtin.artifacts.handoff.generation_metadata import (
 )
 from powercontext.builtin.artifacts.profile.models import ProfileCandidateProposal as RuntimeProfileCandidateProposal
 from powercontext.builtin.artifacts.profile.models import ProfileWriteContent as RuntimeProfileWriteContent
+from powercontext.builtin.artifacts.prompt.models import PromptContent as RuntimePromptContent
 from powercontext.builtin.artifacts.skill import (
     ExternalSkillProviderScan,
     Skill,
@@ -48,9 +58,16 @@ from powercontext.builtin.artifacts.skill import (
     ExternalSkillResolution as RuntimeExternalSkillResolution,
 )
 from powercontext.builtin.artifacts.topic_memory import PublishedTopicMemory, TopicMemorySearchResult
+from powercontext.builtin.artifacts.topic_memory.models import TopicMemoryContent as RuntimeTopicMemoryContent
+from powercontext.builtin.catalog_changes.models import (
+    CatalogChangeCandidate as RuntimeTagCandidate,
+)
+from powercontext.builtin.catalog_changes.models import (
+    CatalogChangeProposal as RuntimeTagProposal,
+)
 from powercontext.builtin.persistence.artifact_governance import ArtifactGovernance
-from powercontext.builtin.review import ArtifactCandidate as RuntimeArtifactCandidate
-from powercontext.builtin.review import ArtifactCandidatePage as RuntimeArtifactCandidatePage
+from powercontext.builtin.review import Candidate as RuntimeCandidate
+from powercontext.builtin.review import CandidatePage as RuntimeCandidatePage
 from powercontext.builtin.review import CandidateStatus as RuntimeCandidateStatus
 from powercontext.builtin.review.generation import (
     GeneratedCandidateResult as RuntimeGeneratedCandidateResult,
@@ -59,38 +76,35 @@ from powercontext.builtin.review.generation import SkillGenerationOrigin as Runt
 from powercontext.builtin.runtime import (
     ActivateHandoff,
     CaptureSource,
+    CaptureWorkingNote,
     Handoff,
     HandoffActivation,
     HandoffArtifactCitation,
     HandoffContent,
     HandoffDraft,
     HandoffEvidenceCheck,
-    HandoffMemoryCitation,
     HandoffOmission,
     HandoffResolution,
     HandoffSourceCitation,
     HandoffStatement,
     InvalidRuntimeRequestError,
     MemoryChange,
-    MemoryChangesPage,
-    MemoryEntriesPage,
-    MemoryEntryInput,
-    MemoryEntryRecord,
     MemoryFlushResult,
-    MemoryHit,
-    MemoryMutationResult,
-    MemorySearchPage,
     PrepareContextRequest,
+    PrepareContextResult,
     PreparedContext,
+    PreparedContextWithReuse,
     PreparedHandoff,
     PrepareHandoff,
-    RememberMemoryRequest,
     SourceReceipt,
     TopicMemoryFlushResult,
 )
 from powercontext.builtin.runtime import (
-    ApproveArtifactCandidateRequest as RuntimeApproveArtifactCandidateRequest,
+    ApproveCandidateRequest as RuntimeApproveCandidateRequest,
 )
+from powercontext.builtin.runtime import BootstrapContext as RuntimeBootstrapContext
+from powercontext.builtin.runtime import BootstrapContextRequest as RuntimeBootstrapContextRequest
+from powercontext.builtin.runtime import BootstrapDeliveryReceipt as RuntimeBootstrapDeliveryReceipt
 from powercontext.builtin.runtime import (
     CommitConnectorCheckpoint as RuntimeCommitConnectorCheckpoint,
 )
@@ -104,13 +118,10 @@ from powercontext.builtin.runtime import (
     GenerateSkillRequest as RuntimeGenerateSkillRequest,
 )
 from powercontext.builtin.runtime import (
-    GetArtifactCandidateRequest as RuntimeGetArtifactCandidateRequest,
+    GetCandidateRequest as RuntimeGetCandidateRequest,
 )
 from powercontext.builtin.runtime import (
     GetExperienceRequest as RuntimeGetExperienceRequest,
-)
-from powercontext.builtin.runtime import (
-    GetMemoryEntryRequest as RuntimeGetMemoryEntryRequest,
 )
 from powercontext.builtin.runtime import GetSkillRequest as RuntimeGetSkillRequest
 from powercontext.builtin.runtime import GetTopicMemoryRequest as RuntimeGetTopicMemoryRequest
@@ -118,34 +129,20 @@ from powercontext.builtin.runtime import (
     ImportExternalSkillRequest as RuntimeImportExternalSkillRequest,
 )
 from powercontext.builtin.runtime import (
-    ListArtifactCandidatesRequest as RuntimeListArtifactCandidatesRequest,
+    ListCandidatesRequest as RuntimeListCandidatesRequest,
 )
 from powercontext.builtin.runtime import ListExternalSkillsRequest as RuntimeListExternalSkillsRequest
-from powercontext.builtin.runtime import (
-    MemoryCitation as RuntimeMemoryCitation,
-)
-from powercontext.builtin.runtime import (
-    MemoryRevisionChanges as RuntimeMemoryRevisionChanges,
-)
 from powercontext.builtin.runtime import (
     ProposeExperienceRequest as RuntimeProposeExperienceRequest,
 )
 from powercontext.builtin.runtime import ProposeSkillRequest as RuntimeProposeSkillRequest
+from powercontext.builtin.runtime import RecordBootstrapDeliveryRequest as RuntimeRecordBootstrapDeliveryRequest
 from powercontext.builtin.runtime import (
-    RejectArtifactCandidateRequest as RuntimeRejectArtifactCandidateRequest,
+    RejectCandidateRequest as RuntimeRejectCandidateRequest,
 )
 from powercontext.builtin.runtime import ResolveExternalSkillRequest as RuntimeResolveExternalSkillRequest
 from powercontext.builtin.runtime import (
-    RetireMemoryEntryRequest as RuntimeRetireMemoryEntryRequest,
-)
-from powercontext.builtin.runtime import (
-    ReviseArtifactCandidateRequest as RuntimeReviseArtifactCandidateRequest,
-)
-from powercontext.builtin.runtime import (
-    ReviseMemoryEntryRequest as RuntimeReviseMemoryEntryRequest,
-)
-from powercontext.builtin.runtime import (
-    SearchMemoryRequest as RuntimeSearchMemoryRequest,
+    ReviseCandidateRequest as RuntimeReviseCandidateRequest,
 )
 from powercontext.builtin.runtime import SearchTopicMemoryRequest as RuntimeSearchTopicMemoryRequest
 from powercontext.builtin.runtime import (
@@ -154,8 +151,9 @@ from powercontext.builtin.runtime import (
 from powercontext.builtin.runtime import (
     SubmitSourceObservation as RuntimeSubmitSourceObservation,
 )
+from powercontext.builtin.runtime import WorkingNoteKind as RuntimeWorkingNoteKind
+from powercontext.builtin.runtime.atomic_memory import AtomicMemoryPage, AtomicMemorySearchPage
 from powercontext.builtin.sources import ExternalSkillImportMode as RuntimeExternalSkillImportMode
-from powercontext.builtin.tags import TagFilter
 from powercontext.builtin.work import (
     AcknowledgeHandoff as RuntimeAcknowledgeHandoff,
 )
@@ -176,25 +174,36 @@ from powercontext.builtin.work import ReceiverChecks as RuntimeReceiverChecks
 from powercontext.builtin.work import RecordTaskOutcome as RuntimeRecordTaskOutcome
 from powercontext.builtin.work import TaskCheck as RuntimeTaskCheck
 from powercontext.builtin.work import TaskOutcome as RuntimeTaskOutcome
+from powercontext.builtin.work import TaskStopReason as RuntimeTaskStopReason
 from powercontext.builtin.work import WorkClaim as RuntimeWorkClaim
 from powercontext.builtin.work import WorkContract as RuntimeWorkContract
 from powercontext.builtin.work import WorkSourceReceipt as RuntimeWorkSourceReceipt
 from powercontext.http import (
     AcknowledgeHandoffRequest,
     ActivateHandoffRequest,
-    ApproveArtifactCandidateRequest,
-    ArtifactCandidate,
-    ArtifactCandidatePage,
+    ApproveCandidateRequest,
     ArtifactReference,
+    AtomicMemoryReadContent,
+    BootstrapDeliveryReceipt,
+    Candidate,
+    CandidateAudit,
     CandidateFamily,
+    CandidateKind,
+    CandidatePage,
     CandidateStatus,
     CaptureContentSourceRequest,
     CaptureContentSourceResponse,
+    CaptureContentSourcesRequest,
+    CaptureContentSourcesResponse,
+    CapturedContentSource,
     CaptureStatus,
+    CaptureWorkingNoteRequest,
+    CatalogChangeProposal,
     CommitConnectorCheckpointRequest,
     CommittedHandoff,
     ConnectorCheckpointState,
     CreateWorkContractRequest,
+    DreamSourceReference,
     EntryChange,
     EntryChangeOperation,
     ExperienceArtifact,
@@ -209,10 +218,9 @@ from powercontext.http import (
     GeneratedCandidateStatus,
     GenerateExperienceRequest,
     GenerateSkillRequest,
-    GetArtifactCandidateRequest,
+    GetCandidateRequest,
     GetConnectorCheckpointRequest,
     GetExperienceRequest,
-    GetMemoryEntryRequest,
     GetSkillRequest,
     GetTopicMemoryRequest,
     HandoffAcknowledgement,
@@ -225,18 +233,12 @@ from powercontext.http import (
     HandoffSchema,
     HandoffSelection,
     ImportExternalSkillRequest,
-    ListArtifactCandidatesRequest,
+    ListCandidatesRequest,
     ListExternalSkillsRequest,
     ListExternalSkillsResponse,
-    ListMemoryChangesResponse,
     ListMemoryEntriesResponse,
     ManagedSkillLibraryEntry,
-    MemoryEntry,
-    MemoryEntryState,
-    MemoryMatchedBy,
     MemoryMutationResponse,
-    MemoryRevisionChanges,
-    MemoryUsedSearchMode,
     PreparedContextSchema,
     PreparedContextStatus,
     PreparedHandoffSchema,
@@ -244,18 +246,16 @@ from powercontext.http import (
     PrepareHandoffRequest,
     ProfileCandidateProposal,
     ProfileWriteContent,
+    PromptContent,
     ProposeExperienceRequest,
     ProposeSkillRequest,
     RecordTaskOutcomeRequest,
-    RejectArtifactCandidateRequest,
+    RejectCandidateRequest,
     ResolveExternalSkillRequest,
-    RetireMemoryEntryRequest,
-    ReviseArtifactCandidateRequest,
-    ReviseMemoryEntryRequest,
+    ReviseCandidateRequest,
     ScanExternalSkillsResponse,
     ScopedStats,
-    SearchMemoryHit,
-    SearchMemoryRequest,
+    SearchArtifactsResponse,
     SearchMemoryResponse,
     SearchTopicMemoryHit,
     SearchTopicMemoryRequest,
@@ -273,6 +273,7 @@ from powercontext.http import (
     SubmitSourceObservationRequest,
     TaskCheck,
     TopicMemoryArtifact,
+    TopicMemoryDreamProposal,
     TopicMemoryFlushStatus,
     TopicMemoryMatchedBy,
     TopicMemoryUsedSearchMode,
@@ -280,6 +281,11 @@ from powercontext.http import (
     WorkSourceKind,
     WorkSourceReceipt,
 )
+from powercontext.http import (
+    AtomicMemoryWriteContent as AtomicMemoryContent,
+)
+from powercontext.http import BootstrapContext as TransportBootstrapContext
+from powercontext.http import BootstrapContextRequest as TransportBootstrapContextRequest
 from powercontext.http import ConnectorBinding as HttpConnectorBinding
 from powercontext.http import (
     FailureRecord as TransportFailureRecord,
@@ -311,9 +317,6 @@ from powercontext.http import (
 from powercontext.http import HandoffGenerationEnvelope as TransportHandoffGenerationEnvelope
 from powercontext.http import HandoffGenerationMetadata as TransportHandoffGenerationMetadata
 from powercontext.http import (
-    HandoffMemoryCitation as TransportHandoffMemoryCitation,
-)
-from powercontext.http import (
     HandoffOmission as TransportHandoffOmission,
 )
 from powercontext.http import (
@@ -326,21 +329,23 @@ from powercontext.http import (
     HandoffStatement as TransportHandoffStatement,
 )
 from powercontext.http import (
-    MemoryCitation as TransportMemoryCitation,
+    PrepareContextRequest as TransportPrepareContextRequest,
 )
 from powercontext.http import (
-    PrepareContextRequest as TransportPrepareContextRequest,
+    PrepareContextResult as TransportPrepareContextResult,
 )
 from powercontext.http import (
     PreparedContext as TransportPreparedContext,
 )
 from powercontext.http import (
-    PreparedHandoff as TransportPreparedHandoff,
+    PreparedContextWithReuse as TransportPreparedContextWithReuse,
 )
 from powercontext.http import (
-    RememberMemoryRequest as TransportRememberMemoryRequest,
+    PreparedHandoff as TransportPreparedHandoff,
 )
+from powercontext.http import RecordBootstrapDeliveryRequest as TransportRecordBootstrapDeliveryRequest
 from powercontext.http import RepairSurface as TransportRepairSurface
+from powercontext.server.atomic_memory import record_response
 from powercontext.sources import (
     ConnectorBinding as RuntimeConnectorBinding,
 )
@@ -353,12 +358,68 @@ from powercontext.sources import (
 from powercontext.sources import SourceRef
 
 
+def artifact_search_response(outcome: ArtifactSearchOutcome, /, *, include_scores: bool) -> SearchArtifactsResponse:
+    """Serialize actual Artifact content while retaining the Family's final match order."""
+
+    results: list[dict[str, Any]] = []
+    for match, artifact in zip(outcome.matches, outcome.artifacts, strict=True):
+        item: dict[str, Any] = {
+            "family": artifact.family,
+            "artifact_id": artifact.artifact_id,
+            "revision": artifact.revision,
+            "content": artifact.content.model_dump(mode="json", by_alias=True, serialize_as_any=True),
+            "lineage": artifact.lineage.model_dump(mode="json", by_alias=True, serialize_as_any=True),
+        }
+        if include_scores:
+            if match.channel_scores is None:
+                raise ValueError("requested Artifact channel scores were not collected")  # noqa: TRY003
+            item["scores"] = {
+                "retrieval": match.retrieval_score,
+                "channels": {
+                    name: {"raw": value.raw, "metric": value.metric, "higher_is_better": value.higher_is_better}
+                    for name, value in match.channel_scores.items()
+                },
+            }
+        results.append(item)
+    return SearchArtifactsResponse.model_validate({"results": results})
+
+
 def capture_request(value: CaptureContentSourceRequest) -> CaptureSource:
     return CaptureSource(
         source_id=value.source_id,
         content=value.content,
         metadata={} if value.metadata is None else value.metadata,
     )
+
+
+# The most Sources one batch ContentSource capture accepts, as the contract states; capabilities report it.
+MAX_CAPTURE_BATCH_SOURCES = 128
+
+
+def capture_requests(value: CaptureContentSourcesRequest) -> tuple[CaptureSource, ...]:
+    if len({item.source_id for item in value.sources}) != len(value.sources):
+        raise InvalidRuntimeRequestError("capture-batch-duplicate-source")
+    return tuple(
+        CaptureSource(
+            source_id=item.source_id,
+            content=item.content,
+            metadata={} if item.metadata is None else item.metadata,
+        )
+        for item in value.sources
+    )
+
+
+def working_note_capture_request(value: CaptureWorkingNoteRequest) -> CaptureWorkingNote:
+    try:
+        return CaptureWorkingNote(
+            source_id=value.source_id,
+            content=value.content,
+            session_id=value.session_id,
+            note_kind=RuntimeWorkingNoteKind(value.note_kind.value),
+            expires_at=value.expires_at,
+        )
+    except (TypeError, ValueError, ValidationError) as error:
+        raise InvalidRuntimeRequestError("working-note") from error
 
 
 def create_work_contract_request(value: CreateWorkContractRequest) -> RuntimeCreateWorkContract:
@@ -414,6 +475,18 @@ def record_task_outcome_request(value: RecordTaskOutcomeRequest) -> RuntimeRecor
                 checks=tuple(_runtime_task_check(check) for check in value.outcome.checks),
                 produced_artifacts=tuple(runtime_artifact_reference(ref) for ref in value.outcome.produced_artifacts),
                 remaining_work=tuple(item.root for item in value.outcome.remaining_work),
+                stop_reason=(
+                    None
+                    if value.outcome.stop_reason is None
+                    else RuntimeTaskStopReason(
+                        kind=value.outcome.stop_reason.kind.value,
+                        condition=value.outcome.stop_reason.condition,
+                        basis=value.outcome.stop_reason.basis.value,
+                        evidence=tuple(
+                            runtime_handoff_citation(citation) for citation in value.outcome.stop_reason.evidence
+                        ),
+                    )
+                ),
             ),
         )
     except ValidationError as error:
@@ -488,8 +561,18 @@ def _runtime_task_check(value: TaskCheck) -> RuntimeTaskCheck:
 def capture_response(value: SourceReceipt) -> CaptureContentSourceResponse:
     return CaptureContentSourceResponse(
         status=CaptureStatus.ACCEPTED,
-        source=SourceReference(name=value.source_ref.source_type, source_id=value.source_ref.source_id),
+        source=source_reference(value.source_ref),
         position=value.sequence,
+    )
+
+
+def captures_response(values: Sequence[SourceReceipt]) -> CaptureContentSourcesResponse:
+    return CaptureContentSourcesResponse(
+        status=CaptureStatus.ACCEPTED,
+        sources=[
+            CapturedContentSource(source=source_reference(value.source_ref), position=value.sequence)
+            for value in values
+        ],
     )
 
 
@@ -561,13 +644,9 @@ def flush_response(value: MemoryFlushResult) -> FlushMemoryResponse:
         high_watermark=value.high_watermark,
         processed_source_count=value.source_count,
         memory=None if value.memory_ref is None else artifact_reference(value.memory_ref),
-    )
-
-
-def remember_request(value: TransportRememberMemoryRequest) -> RememberMemoryRequest:
-    return RememberMemoryRequest(
-        entries=(MemoryEntryInput(kind=value.kind, text=value.text, reason=value.reason),),
-        expected_revision=value.expected_revision,
+        remaining_work=value.remaining_work,
+        held_count=value.held_count,
+        hold_codes=list(value.hold_codes),
     )
 
 
@@ -576,7 +655,6 @@ def propose_experience_request(value: ProposeExperienceRequest) -> RuntimePropos
         proposal=experience_content(value.proposal),
         sources=tuple(runtime_source_reference(source) for source in value.source_refs),
         artifacts=tuple(runtime_artifact_reference(artifact) for artifact in value.artifact_refs),
-        memory_citations=tuple(runtime_citation(citation) for citation in value.memory_citations or ()),
         target=None if value.target is None else runtime_artifact_reference(value.target),
         reason=value.reason,
     )
@@ -619,8 +697,9 @@ def get_skill_request(value: GetSkillRequest) -> RuntimeGetSkillRequest:
     return RuntimeGetSkillRequest(artifact=runtime_artifact_reference(value.artifact))
 
 
-def list_candidates_request(value: ListArtifactCandidatesRequest) -> RuntimeListArtifactCandidatesRequest:
-    return RuntimeListArtifactCandidatesRequest(
+def list_candidates_request(value: ListCandidatesRequest) -> RuntimeListCandidatesRequest:
+    return RuntimeListCandidatesRequest(
+        candidate_kind=None if value.candidate_kind is None else value.candidate_kind.value,
         status=RuntimeCandidateStatus(value.status.value),
         family=None if value.family is None else value.family.value,
         cursor=value.cursor,
@@ -628,50 +707,64 @@ def list_candidates_request(value: ListArtifactCandidatesRequest) -> RuntimeList
     )
 
 
-def get_candidate_request(value: GetArtifactCandidateRequest) -> RuntimeGetArtifactCandidateRequest:
-    return RuntimeGetArtifactCandidateRequest(candidate_id=value.candidate_id)
+def get_candidate_request(value: GetCandidateRequest) -> RuntimeGetCandidateRequest:
+    return RuntimeGetCandidateRequest(candidate_id=value.candidate_id)
 
 
-def approve_candidate_request(value: ApproveArtifactCandidateRequest) -> RuntimeApproveArtifactCandidateRequest:
-    return RuntimeApproveArtifactCandidateRequest(
+def approve_candidate_request(value: ApproveCandidateRequest) -> RuntimeApproveCandidateRequest:
+    return RuntimeApproveCandidateRequest(
         candidate_id=value.candidate_id,
         expected_version=value.expected_version,
     )
 
 
-def reject_candidate_request(value: RejectArtifactCandidateRequest) -> RuntimeRejectArtifactCandidateRequest:
-    return RuntimeRejectArtifactCandidateRequest(
+def reject_candidate_request(value: RejectCandidateRequest) -> RuntimeRejectCandidateRequest:
+    return RuntimeRejectCandidateRequest(
         candidate_id=value.candidate_id,
         expected_version=value.expected_version,
         reason=value.reason,
     )
 
 
-def revise_candidate_request(value: ReviseArtifactCandidateRequest) -> RuntimeReviseArtifactCandidateRequest:
-    return RuntimeReviseArtifactCandidateRequest(
+def revise_candidate_request(value: ReviseCandidateRequest) -> RuntimeReviseCandidateRequest:
+    from powercontext.builtin.review.errors import InvalidCandidateError
+
+    tag = isinstance(value.proposal, CatalogChangeProposal)
+    if (value.sources is not None or value.artifacts is not None) and not tag:
+        raise InvalidCandidateError("evidence", "sources/artifacts are only accepted for Tag proposals")
+    if (value.sources is not None and "source_refs" in value.model_fields_set) or (
+        value.artifacts is not None and "artifact_refs" in value.model_fields_set
+    ):
+        raise InvalidCandidateError("evidence", "use one spelling for each evidence collection")
+    sources = (
+        None if value.source_refs is None else tuple(runtime_source_reference(source) for source in value.source_refs)
+    )
+    artifacts = (
+        None
+        if value.artifact_refs is None
+        else tuple(runtime_artifact_reference(artifact) for artifact in value.artifact_refs)
+    )
+    if tag:
+        sources = (
+            (None if "source_refs" not in value.model_fields_set else sources)
+            if value.sources is None
+            else tuple(runtime_source_type_reference(source) for source in value.sources)
+        )
+        artifacts = (
+            (None if "artifact_refs" not in value.model_fields_set else artifacts)
+            if value.artifacts is None
+            else tuple(runtime_artifact_reference(ref) for ref in value.artifacts)
+        )
+    return RuntimeReviseCandidateRequest(
         candidate_id=value.candidate_id,
         expected_version=value.expected_version,
-        proposal=reviewed_content(value.proposal),
-        sources=tuple(runtime_source_reference(source) for source in value.source_refs),
-        artifacts=tuple(runtime_artifact_reference(artifact) for artifact in value.artifact_refs),
-        memory_citations=(
-            None
-            if value.memory_citations is None
-            else tuple(runtime_citation(citation) for citation in value.memory_citations or ())
-        ),
+        proposal=RuntimeTagProposal.model_validate_json(value.proposal.model_dump_json())
+        if tag
+        else reviewed_content(value.proposal),
+        sources=sources,
+        artifacts=artifacts,
         target=None if value.target is None else runtime_artifact_reference(value.target),
         reason=value.reason,
-    )
-
-
-def search_request(value: SearchMemoryRequest) -> RuntimeSearchMemoryRequest:
-    return RuntimeSearchMemoryRequest(
-        query=value.query,
-        limit=value.limit,
-        mode=value.mode.value,
-        tag_filter=None
-        if value.tag_filter is None
-        else TagFilter.model_validate_json(value.tag_filter.model_dump_json()),
     )
 
 
@@ -687,10 +780,23 @@ def prepare_context_request(value: TransportPrepareContextRequest) -> PrepareCon
     return PrepareContextRequest.model_validate_json(value.model_dump_json(exclude={"scope_id"}, exclude_unset=True))
 
 
+def bootstrap_context_request(value: TransportBootstrapContextRequest) -> RuntimeBootstrapContextRequest:
+    return RuntimeBootstrapContextRequest.model_validate_json(
+        value.model_dump_json(exclude={"scope_id"}, exclude_unset=True)
+    )
+
+
+def record_bootstrap_delivery_request(
+    value: TransportRecordBootstrapDeliveryRequest,
+) -> RuntimeRecordBootstrapDeliveryRequest:
+    return RuntimeRecordBootstrapDeliveryRequest.model_validate_json(value.model_dump_json(exclude={"scope_id"}))
+
+
 def activate_handoff_request(value: ActivateHandoffRequest) -> ActivateHandoff:
     return ActivateHandoff(
         boundary_source=runtime_source_reference(value.boundary_source),
         objective=value.objective,
+        rollover_reasons=tuple(reason.value for reason in value.rollover_reasons),
         evidence=tuple(runtime_handoff_citation(citation) for citation in value.evidence),
         max_bytes=value.max_bytes,
     )
@@ -709,6 +815,7 @@ def handoff_activation_response(value: HandoffActivation) -> TransportHandoffAct
 def prepare_handoff_request(value: PrepareHandoffRequest) -> PrepareHandoff:
     return PrepareHandoff(
         objective=value.objective,
+        rollover_reasons=tuple(reason.value for reason in value.rollover_reasons),
         evidence=tuple(runtime_handoff_citation(citation) for citation in value.evidence),
         max_bytes=value.max_bytes,
     )
@@ -783,29 +890,25 @@ def handoff_resolution_response(value: HandoffResolution) -> TransportHandoffRes
     })
 
 
-def get_request(value: GetMemoryEntryRequest) -> RuntimeGetMemoryEntryRequest:
-    return RuntimeGetMemoryEntryRequest(citation=runtime_citation(value.citation))
-
-
-def revise_request(value: ReviseMemoryEntryRequest) -> RuntimeReviseMemoryEntryRequest:
-    return RuntimeReviseMemoryEntryRequest(
-        citation=runtime_citation(value.citation),
-        kind=value.kind,
-        text=value.text,
-        reason=value.reason,
-    )
-
-
-def retire_request(value: RetireMemoryEntryRequest) -> RuntimeRetireMemoryEntryRequest:
-    return RuntimeRetireMemoryEntryRequest(citation=runtime_citation(value.citation), reason=value.reason)
-
-
-def search_response(value: MemorySearchPage) -> SearchMemoryResponse:
-    return SearchMemoryResponse(
-        memory=None if value.memory_ref is None else artifact_reference(value.memory_ref),
-        mode=None if value.mode is None else MemoryUsedSearchMode(value.mode),
-        hits=[search_hit(hit) for hit in value.hits],
-    )
+def search_response(value: AtomicMemorySearchPage) -> SearchMemoryResponse:
+    return SearchMemoryResponse.model_validate({
+        "mode": value.mode,
+        "hits": [
+            {
+                "memory": {
+                    "artifact": hit.hit.artifact_ref.model_dump(mode="json"),
+                    "state_version": hit.hit.state_version,
+                    "kind": hit.hit.kind,
+                    "text": hit.hit.text,
+                    "state": "active",
+                    "merged_into_id": None,
+                },
+                "score": hit.hit.score,
+                "matched_by": list(hit.matched_by),
+            }
+            for hit in value.hits
+        ],
+    })
 
 
 def topic_memory_flush_response(value: TopicMemoryFlushResult) -> FlushTopicMemoryResponse:
@@ -841,37 +944,104 @@ def topic_memory_response(value: PublishedTopicMemory) -> TopicMemoryArtifact:
 
 
 def prepared_context_response(value: PreparedContext) -> TransportPreparedContext:
-    return TransportPreparedContext.model_validate({
+    payload: dict[str, object] = {
         "schema": PreparedContextSchema(value.schema_version),
         "status": PreparedContextStatus(value.status),
         "content": value.content,
         "content_bytes": value.content_bytes,
-    })
+    }
+    if value.receipt is not None:
+        payload["receipt"] = value.receipt.model_dump(mode="json", by_alias=True)
+    try:
+        response = TransportPreparedContext.model_validate(payload)
+    except ValidationError:
+        if value.receipt is None:
+            raise
+        return _prepared_context_without_receipt(payload, "receipt-schema-invalid")
+    if response.receipt is not None:
+        wire = json.dumps(
+            response.receipt.model_dump(mode="json", by_alias=True, exclude_unset=True),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        if len(wire.encode("utf-8")) > 8192:
+            return _prepared_context_without_receipt(payload, "receipt-byte-limit")
+    return response
 
 
-def entries_response(value: MemoryEntriesPage) -> ListMemoryEntriesResponse:
+def _prepared_context_without_receipt(payload: dict[str, object], error_code: str) -> TransportPreparedContext:
+    log_safely(
+        logging.getLogger(__name__),
+        logging.WARNING,
+        "PreparedContext Receipt omitted",
+        extra={
+            "event": "context.receipt.omitted",
+            "operation": "prepare_context",
+            "outcome": "failure",
+            "unit": "context",
+            "error_code": error_code,
+        },
+    )
+    return TransportPreparedContext.model_validate({key: item for key, item in payload.items() if key != "receipt"})
+
+
+def prepare_context_result_response(value: PrepareContextResult) -> TransportPrepareContextResult:
+    if isinstance(value, PreparedContextWithReuse):
+        result = TransportPreparedContextWithReuse.model_validate({
+            "schema": value.schema_version,
+            "context": prepared_context_response(value.context).model_dump(by_alias=True, exclude_unset=True),
+            "reuse": value.reuse.model_dump(mode="json", by_alias=True),
+        })
+        return TransportPrepareContextResult(root=result)
+    return TransportPrepareContextResult(root=prepared_context_response(value))
+
+
+def bootstrap_context_response(value: RuntimeBootstrapContext) -> TransportBootstrapContext:
+    return TransportBootstrapContext.model_validate_json(value.model_dump_json(by_alias=True))
+
+
+def bootstrap_delivery_response(value: RuntimeBootstrapDeliveryReceipt) -> BootstrapDeliveryReceipt:
+    return BootstrapDeliveryReceipt.model_validate_json(value.model_dump_json())
+
+
+def entries_response(value: AtomicMemoryPage) -> ListMemoryEntriesResponse:
     return ListMemoryEntriesResponse(
-        memory=None if value.memory_ref is None else artifact_reference(value.memory_ref),
-        entries=[memory_entry(item) for item in value.entries],
+        entries=[record_response(item) for item in value.items], next_cursor=value.next_cursor
     )
 
 
-def mutation_response(value: MemoryMutationResult) -> MemoryMutationResponse:
-    return MemoryMutationResponse(
-        memory=artifact_reference(value.memory_ref),
-        entry=None if value.entry is None else memory_entry(value.entry),
-    )
+def mutation_response(value: AtomicMemoryMutationResult) -> MemoryMutationResponse:
+    return MemoryMutationResponse(changed=value.changed, records=[record_response(item) for item in value.records])
 
 
-def changes_response(value: MemoryChangesPage) -> ListMemoryChangesResponse:
-    return ListMemoryChangesResponse(
-        memory=None if value.memory_ref is None else artifact_reference(value.memory_ref),
-        revisions=[revision_changes(revision) for revision in value.revisions],
-    )
-
-
-def candidate_response(value: RuntimeArtifactCandidate[Any]) -> ArtifactCandidate:
-    return ArtifactCandidate(
+def candidate_response(value: RuntimeCandidate[Any] | RuntimeTagCandidate) -> Candidate:
+    if isinstance(value, RuntimeTagCandidate):
+        return Candidate.model_validate({
+            "candidate_kind": "tag",
+            "candidate_id": value.candidate_id,
+            "version": value.version,
+            "family": CandidateFamily(value.proposal.target.family),
+            "status": CandidateStatus(value.status),
+            "proposal": CatalogChangeProposal.model_validate_json(value.proposal.model_dump_json()),
+            "source_refs": [source_reference(ref) for ref in value.sources],
+            "artifact_refs": [artifact_reference(ref) for ref in value.artifacts],
+            "target": None,
+            "reason": value.reason,
+            "result_artifact": None,
+            "decision_reason": value.decision_reason,
+            "audit": None
+            if value.audit is None
+            else CandidateAudit.model_validate(value.audit.model_dump(mode="json")),
+            "result": None
+            if value.result is None
+            else {**value.result.model_dump(mode="json"), "etag": value.result.etag},
+            "operation": value.operation,
+            "origin": value.origin,
+            "dream_run_id": value.dream_run_id,
+        })
+    return Candidate(
+        candidate_kind=CandidateKind.ARTIFACT,
         candidate_id=value.candidate_id,
         version=value.version,
         family=CandidateFamily(value.family),
@@ -879,23 +1049,26 @@ def candidate_response(value: RuntimeArtifactCandidate[Any]) -> ArtifactCandidat
         proposal=reviewed_proposal(value.proposal),
         source_refs=[source_reference(source) for source in value.sources],
         artifact_refs=[artifact_reference(artifact) for artifact in value.artifacts],
-        memory_citations=[transport_citation(citation) for citation in value.memory_citations],
         target=None if value.target is None else artifact_reference(value.target),
         reason=value.reason,
         result_artifact=None if value.result_artifact is None else artifact_reference(value.result_artifact),
+        auto_approved_by=value.auto_approved_by,
         decision_reason=value.decision_reason,
+        audit=None if value.audit is None else CandidateAudit.model_validate(value.audit.model_dump(mode="json")),
     )
 
 
 def generated_candidate_response(value: RuntimeGeneratedCandidateResult) -> GeneratedCandidateResponse:
     return GeneratedCandidateResponse(
-        status=GeneratedCandidateStatus.PENDING if value.generated else GeneratedCandidateStatus.NO_OP,
+        status=GeneratedCandidateStatus(value.candidate.status.value)
+        if value.candidate is not None
+        else GeneratedCandidateStatus.NO_OP,
         candidate=None if value.candidate is None else candidate_response(value.candidate),
     )
 
 
-def candidate_page_response(value: RuntimeArtifactCandidatePage[Any]) -> ArtifactCandidatePage:
-    return ArtifactCandidatePage(
+def candidate_page_response(value: RuntimeCandidatePage[Any]) -> CandidatePage:
+    return CandidatePage(
         candidates=[candidate_response(candidate) for candidate in value.candidates],
         next_cursor=value.next_cursor,
     )
@@ -907,7 +1080,6 @@ def experience_response(value: Experience) -> ExperienceArtifact:
         content=experience_proposal(value.content),
         source_refs=[source_reference(source) for source in value.lineage.sources],
         artifact_refs=[artifact_reference(artifact) for artifact in value.lineage.artifacts],
-        memory_citations=[transport_citation(citation) for citation in value.lineage.memory_citations],
     )
 
 
@@ -917,7 +1089,6 @@ def skill_response(value: Skill) -> SkillArtifact:
         content=skill_proposal(value.content),
         source_refs=[source_reference(source) for source in value.lineage.sources],
         artifact_refs=[artifact_reference(artifact) for artifact in value.lineage.artifacts],
-        memory_citations=[],
     )
 
 
@@ -1063,8 +1234,31 @@ def skill_proposal(value: SkillContent) -> SkillProposal:
 
 
 def reviewed_content(
-    value: ExperienceProposal | SkillProposal | ProfileWriteContent,
-) -> ExperienceContent | SkillContent | RuntimeProfileWriteContent:
+    value: ExperienceProposal
+    | SkillProposal
+    | ProfileWriteContent
+    | AtomicMemoryContent
+    | AtomicMemoryReadContent
+    | TopicMemoryDreamProposal
+    | TransportHandoffContent
+    | PromptContent,
+) -> (
+    ExperienceContent
+    | SkillContent
+    | RuntimeProfileWriteContent
+    | RuntimeAtomicMemoryContent
+    | RuntimeTopicMemoryContent
+    | HandoffContent
+    | RuntimePromptContent
+):
+    if isinstance(value, PromptContent):
+        return RuntimePromptContent.model_validate_json(value.model_dump_json())
+    if isinstance(value, TransportHandoffContent):
+        return runtime_handoff_content(value)
+    if isinstance(value, TopicMemoryDreamProposal):
+        return RuntimeTopicMemoryContent.model_validate(value.model_dump(mode="json"))
+    if isinstance(value, (AtomicMemoryContent, AtomicMemoryReadContent)):
+        return RuntimeAtomicMemoryContent.model_validate(value.model_dump(mode="json"))
     if isinstance(value, ProfileWriteContent):
         return RuntimeProfileWriteContent.model_validate(value.model_dump(mode="json"))
     if isinstance(value, ExperienceProposal):
@@ -1072,7 +1266,27 @@ def reviewed_content(
     return skill_content(value)
 
 
-def reviewed_proposal(value: object) -> ExperienceProposal | SkillProposal | ProfileCandidateProposal:
+def reviewed_proposal(
+    value: object,
+) -> (
+    ExperienceProposal
+    | SkillProposal
+    | ProfileCandidateProposal
+    | AtomicMemoryReadContent
+    | TopicMemoryDreamProposal
+    | TransportHandoffContent
+    | PromptContent
+):
+    if isinstance(value, RuntimePromptContent):
+        return PromptContent.model_validate_json(value.model_dump_json())
+    if isinstance(value, HandoffContent):
+        return handoff_content(value)
+    if isinstance(value, RuntimeTopicMemoryContent):
+        return TopicMemoryDreamProposal.model_validate(value.model_dump(mode="json"))
+    if isinstance(value, RuntimeAtomicMemoryContent):
+        return AtomicMemoryReadContent.model_validate(
+            value.model_dump(mode="json", by_alias=True, exclude={"creation"})
+        )
     if isinstance(value, RuntimeProfileCandidateProposal):
         return ProfileCandidateProposal.model_validate(value.model_dump(mode="json", by_alias=True))
     if isinstance(value, ExperienceContent):
@@ -1095,39 +1309,27 @@ def runtime_artifact_reference(value: ArtifactReference) -> ArtifactRef:
 
 
 def source_reference(value: SourceRef) -> SourceReference:
-    return SourceReference(name=value.source_type, source_id=value.source_id)
+    return SourceReference.model_validate({
+        "name": value.source_type,
+        "source_id": value.source_id,
+        "locator": None if value.locator is None else value.locator.model_dump(mode="json"),
+    })
 
 
 def runtime_source_reference(value: SourceReference) -> SourceRef:
-    return SourceRef(source_type=value.name, source_id=value.source_id)
+    return SourceRef.model_validate({
+        "source_type": value.name,
+        "source_id": value.source_id,
+        "locator": None if value.locator is None else value.locator.model_dump(mode="json"),
+    })
 
 
 def source_type_reference(value: SourceRef) -> SourceTypeReference:
-    return SourceTypeReference(source_type=value.source_type, source_id=value.source_id)
+    return SourceTypeReference.model_validate(value.model_dump(mode="json"))
 
 
-def runtime_source_type_reference(value: SourceTypeReference) -> SourceRef:
-    return SourceRef(source_type=value.source_type, source_id=value.source_id)
-
-
-def runtime_citation(value: TransportMemoryCitation) -> RuntimeMemoryCitation:
-    return RuntimeMemoryCitation(
-        memory_ref=ArtifactRef(
-            family=value.memory_ref.family,
-            artifact_id=value.memory_ref.artifact_id,
-            revision=value.memory_ref.revision,
-        ),
-        entry_id=value.entry_id,
-        entry_version_id=value.entry_version_id,
-    )
-
-
-def transport_citation(value: RuntimeMemoryCitation) -> TransportMemoryCitation:
-    return TransportMemoryCitation(
-        memory_ref=artifact_reference(value.memory_ref),
-        entry_id=value.entry_id,
-        entry_version_id=value.entry_version_id,
-    )
+def runtime_source_type_reference(value: SourceTypeReference | DreamSourceReference) -> SourceRef:
+    return SourceRef.model_validate(value.model_dump(mode="json"))
 
 
 def runtime_handoff_citation(value: TransportHandoffCitation) -> RuntimeHandoffCitation:
@@ -1136,8 +1338,6 @@ def runtime_handoff_citation(value: TransportHandoffCitation) -> RuntimeHandoffC
         return HandoffSourceCitation(source_ref=runtime_source_reference(citation.source_ref))
     if isinstance(citation, TransportHandoffArtifactCitation):
         return HandoffArtifactCitation(artifact_ref=runtime_artifact_reference(citation.artifact_ref))
-    if isinstance(citation, TransportHandoffMemoryCitation):
-        return HandoffMemoryCitation(memory_citation=runtime_citation(citation.memory_citation))
     raise TypeError(f"unsupported Handoff citation: {type(citation).__name__}")  # noqa: TRY003
 
 
@@ -1151,11 +1351,6 @@ def handoff_citation(value: RuntimeHandoffCitation) -> TransportHandoffCitation:
         citation = TransportHandoffArtifactCitation(
             kind="artifact",
             artifact_ref=artifact_reference(value.artifact_ref),
-        )
-    elif isinstance(value, HandoffMemoryCitation):
-        citation = TransportHandoffMemoryCitation(
-            kind="memory",
-            memory_citation=transport_citation(value.memory_citation),
         )
     else:
         raise TypeError(f"unsupported Handoff citation: {type(value).__name__}")  # noqa: TRY003
@@ -1233,39 +1428,4 @@ def entry_change(value: MemoryChange) -> EntryChange:
         from_entry_version_id=value.from_entry_version_id,
         to_entry_version_id=value.to_entry_version_id,
         reason=value.reason,
-    )
-
-
-def revision_changes(value: RuntimeMemoryRevisionChanges) -> MemoryRevisionChanges:
-    return MemoryRevisionChanges(
-        memory_ref=artifact_reference(value.memory_ref),
-        changes=[entry_change(change) for change in value.changes],
-    )
-
-
-def search_hit(value: MemoryHit) -> SearchMemoryHit:
-    return SearchMemoryHit(
-        citation=transport_citation(
-            RuntimeMemoryCitation(
-                memory_ref=value.memory_ref,
-                entry_id=value.entry_id,
-                entry_version_id=value.entry_version_id,
-            )
-        ),
-        text=value.text,
-        score=value.score,
-        matched_by=[MemoryMatchedBy(channel) for channel in value.matched_by],
-    )
-
-
-def memory_entry(value: MemoryEntryRecord) -> MemoryEntry:
-    entry = value.entry
-    return MemoryEntry(
-        citation=transport_citation(value.citation),
-        version=entry.version,
-        kind=entry.kind,
-        text=entry.text,
-        state=MemoryEntryState(value.state),
-        source_refs=[SourceReference(name=source.source_type, source_id=source.source_id) for source in entry.sources],
-        artifact_refs=[artifact_reference(reference) for reference in entry.artifacts],
     )

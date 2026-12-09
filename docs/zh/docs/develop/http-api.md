@@ -21,6 +21,14 @@ HTTP API 是访问 PowerContext Server 的语言无关接口。默认 base URL �
 请求仍需鉴权。`/openapi.json` 需要 Bearer token。浏览器地址栏无法添加该 header；应使用可信的代理或浏览器配置注入
 header，或者通过带鉴权的命令下载 `/openapi.json`。不要把 token 放进 URL。
 
+## 不触发就绪探测的连接身份
+
+`GET /v1/connection/identity` 返回 `server_id`、`authentication`（`disabled` 或 `authenticated`）、
+`access_mode` 和可为空的 `principal`。它沿用请求鉴权及 `access.self`，不要求 `server.observe`，
+也不调用模型／Provider 就绪探测。明确的匿名身份要求认证和 Access 强制授权同时禁用；401、403 或 503 均不代表匿名模式。
+结果不授予资源权限，也不证明远端二进制身份。Python 客户端提供 `get_connection_identity()`。
+就绪检查仍通过单独请求 `/health/ready` 执行。
+
 ## 请求鉴权
 
 默认的 loopback 安装不启用鉴权。运维者启用鉴权后，API 和 MCP 请求需要携带：
@@ -68,7 +76,8 @@ curl --fail \
   "$POWERCONTEXT_URL/v1/memory/remember"
 ```
 
-响应包含精确 citation。后续请求需要修订、停用或读取这个不可变 revision 时，应保留并传回该 citation。
+响应的 `records` 包含独立记忆的 `artifact`、正文、状态和 `state_version`。用精确 ArtifactRef 读取历史版本，
+用通用 Artifact 接口和内容 ETag 编辑，用 Atomic Memory 接口遗忘或恢复。完整示例见[原子记忆](../workflows/atomic-memory.md)。
 
 在同一个 scope 中搜索 active entry：
 
@@ -105,8 +114,13 @@ Scope 的读取角色继承提示词的读取和使用权限，创建者拥有�
 读取结果不能直接作为 Prompt 内容写回：保存 Auto 时，`powercontext.prompt.v1` 中的 `instructions` 和
 `demonstrations` 仍为空。
 
-`/prompts` 页面以只读方式展示 Auto 指令。首次切换到自定义时以默认指令为起点，切换模式会保留未保存的自定义
-指令和案例，并可展开查看当前部署的内置指令进行对照。
+`/dashboard/prompts` 页面展示所有已配置 Prompt。对于 `profile.generate`，该页面同时提供编辑入口，可从
+**Profile → 画像生成提示词** 进入：选择 Scope，查看 Auto/Custom 模式、当前生效指令、内置默认值、能力状态
+及已保存版本；首次切换到 Custom 以内置默认值为起点；保存新版本不会调用推理、启用生成或重处理历史 Source。
+创建冲突（`409`）和版本冲突（`412`）会保留草稿并把提交目标对准最新 ETag 供协调修改。enforced 模式下写入需要当前
+`scope.admin`；`disabled` 模式无强制检查。只有 `profile.generate` 能力状态为 `supported` 时才允许保存自定义指令；
+能力为 `disabled` 时仍可查看且已有 Custom 配置仍可切回 Auto，但不能保存新的 Custom 指令。没有指令的外部管理 Prompt
+显示为不可用。其他 Prompt key 在 Dashboard 中仍为只读。
 
 通过 `GET /v1/scopes/{scope_id}/artifacts/prompt/{prompt_key}/revisions` 查看不可变的版本历史，通过
 `POST /v1/scopes/{scope_id}/prompts/{prompt_key}/demonstrations` 生成可编辑示例。示例不会自动保存。
@@ -149,7 +163,8 @@ Source、Memory 或 Artifact 接口；除非另有 scope 或 Artifact role，否
 每条审计事件会把 effective `principal` 与可信 `actor` 记录为两个独立的 opaque identity。
 
 Access wire contract 只使用 `server`、`scope` 和 `artifact` 三种 Resource Kind。Artifact Resource 使用逻辑 identity
-`{family, artifact_id}`，刻意不包含 Revision；Memory 可使用仅含 `entry_id` 的 `memory_entry` selector 缩小授权单位。
+`{family, artifact_id}`，刻意不包含 Revision。Atomic Memory 每条记忆独立授权，不使用 entry selector。
+旧 `memory_entry` selector 只用于迁移前的 Memory 身份；停服迁移将有效条目授权转到对应 Atomic Memory。
 未知 Family、未实现 Prompt lifecycle 的 `prompt` 或不匹配的 selector/role 都不会创建 Binding。`/v1/access/me` 会报告
 当前 mode、Provider 能力和每个 Artifact Family 的启用状态。
 
@@ -158,7 +173,7 @@ Access wire contract 只使用 `server`、`scope` 和 `artifact` 三种 Resource
 可以覆盖 source 的历史与后续 Revision，而每次 publication 仍会记录实际复制的精确 Revision 和 provenance。
 host-local projection 由对应的 Scope 与 Artifact 权限保护。
 
-Prompt 发布返回 `422 / artifact_publication_unsupported`，不会创建目标 Artifact。要在另一个 Scope 中配置 Prompt，
+Atomic Memory 不支持跨 Scope 发布。Prompt 发布返回 `422 / artifact_publication_unsupported`，不会创建目标 Artifact。要在另一个 Scope 中配置 Prompt，
 请使用 `POST /v1/scopes/{scope_id}/artifacts`，指定 `family=prompt` 和已注册的 `prompt_key`；更新时使用
 `PUT /v1/scopes/{scope_id}/artifacts/prompt/{prompt_key}` 并携带 `If-Match`。这些操作会保留 Prompt 的固定身份并校验内容。
 
@@ -178,15 +193,21 @@ Principal，并注入 Authorization Provider。HTTP 与 MCP 使用同一个策�
 | --- | --- | --- |
 | 健康与能力 | `/health/*`、`/v1/capabilities` | 探测部署状态并查看已启用的 Runtime 行为 |
 | Access Control | `/v1/access/*` | 查看身份、检查决策，并管理 role、Binding 和审计事件 |
-| Source 与 Context | `/v1/sources/content`、`/v1/context/prepare` | 采集证据并准备有界 Context |
+| Source 与 Context | `/v1/sources/content`、`/v1/sources/content/batch`、`/v1/scopes/{scope_id}/subject-sources`、`/v1/context/prepare` | 采集证据、向业务与主体 Scope 写入 Source，并准备有界 Context |
 | 工作连续性 | `/v1/work/*` | 创建 Work Contract、准备或确认 Handoff、记录 Outcome |
 | 底层 Handoff | `/v1/handoff/*` | activate、prepare、finalize、commit 或 continue Handoff |
-| Memory | `/v1/memory/*` | flush、remember、search、list、get、revise、retire 和查看变更 |
+| Atomic Memory | `/v1/atomic-memory/*`、`/v1/scopes/{scope_id}/artifacts/*`（`family=atomic-memory`） | 检索、管理列表、状态、合并、遗忘和恢复；创建、读取、修订正文及查询历史 |
+| Memory 兼容入口 | `/v1/memory/*` | 保留 flush、remember、search、list 和旧身份读取；旧集合修改返回明确的不支持错误 |
+| Topic Memory | `/v1/topic-memory/*`、`/v1/scopes/{scope_id}/artifacts/*`（`family=topic-memory`） | 请求后台处理、检索和展开主题；创建、读取、修订正文及查询历史 |
+| Profile | `/v1/profile/*`、`/v1/scopes/{scope_id}/profile-policy`、`/v1/scopes/{scope_id}/artifacts/*`（`family=profile`） | 处理画像生成、配置生成策略、读写画像及查询历史 |
 | Experience 与 Skill | `/v1/experience/*`、`/v1/skill/*`、`/v1/skills/*` | propose、review、打包、治理、分发并读取 managed Skill Revision |
-| 审核 | `/v1/artifact-candidates/*` | 列出、检查、修订、批准或拒绝 pending Candidate |
+| 审核 | `/v1/candidates/*` | 列出、检查、修订、批准或拒绝 pending Candidate |
 | 外部 Skill | `/v1/external-skills/*` | 扫描已配置 target，解析或导入 package |
 | Handoff Report | `/v1/handoff-reports/*` | 按 Scope selection 生成只读报告 |
 | 统计 | `/v1/stats` | 读取指定 scope 的使用统计 |
+
+创建 Artifact 使用 `POST /v1/scopes/{scope_id}/artifacts`，在请求体中指定 `family`。
+Profile 的候选审核复用 `/v1/candidates/*`。
 
 完整路径、schema、限制和状态码以 OpenAPI 契约为准。高层工作流和 Python 示例见[接口](interfaces.md)。
 
@@ -204,6 +225,13 @@ Principal，并注入 Authorization Provider。HTTP 与 MCP 使用同一个策�
 }
 ```
 
+`invalid_request` 的 `details` 在路由拒绝已知的请求级条件时可能包含 `{"reason": "<stable-code>"}`。reason 是固定的小写标识（例如 `context-binding-required`），不会回显请求内容。Gateway 使用该错误码报告不可重试的拒绝。
+
+Atomic Memory 正文最多为 8192 个 UTF-8 字节，超过限制返回 HTTP `422`。
+旧 citation 读取、修订、停用和集合级并发前提返回 `legacy_memory_operation_unsupported`，不能通过删除并发前提自动重试。
+新内容编辑缺少 `If-Match` 返回 `428`，版本过期返回 `412`；合并和生命周期状态冲突返回 `409`。
+完整错误及替代操作见[原子记忆](../workflows/atomic-memory.md)。
+
 常见状态码：
 
 | 状态码 | 含义 |
@@ -217,5 +245,5 @@ Principal，并注入 Authorization Provider。HTTP 与 MCP 使用同一个策�
 | `503` | 必需的 Runtime 绑定或依赖不可用 |
 | `500` | Server 发生错误，但不会暴露内部细节 |
 
-每个响应都包含 `X-PowerContext-Request-ID`，排查失败请求时应记录它。修订或停用 Memory 时应传回精确 citation。
+每个响应都包含 `X-PowerContext-Request-ID`，排查失败请求时应记录它。编辑记忆应保留读取时的内容 ETag；遗忘使用精确 ArtifactRef 和 state_version。
 Candidate 审核写操作需要当前 `expected_version`；收到 `409` 后，应重新读取 Candidate，再决定是否重试。

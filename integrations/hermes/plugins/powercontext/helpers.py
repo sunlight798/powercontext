@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,15 @@ DEFAULT_TIMEOUT = 5.0
 MAX_TURN_CHARS = 50_000
 MAX_PRECOMPRESS_CHARS = 30_000
 PRECOMPRESS_ROLES = {"user", "assistant"}
+CAPTURE_COVERAGE_KEY = "powercontext_capture_coverage"
+CAPTURE_COVERAGE_SCHEMA = "powercontext.capture-coverage.v1"
+_CAPTURE_PROFILES = {
+    "hermes-turn-text.v1": "user_assistant_text_pair",
+    "hermes-precompress-text.v1": "new_user_assistant_window",
+    "gateway-turn-text.v1": "gateway_turn_projection",
+    "gateway-turn-text.v2": "gateway_turn_projection",
+}
+_CAPTURE_REASONS = frozenset({"character_limit", "field_byte_limit", "transcript_byte_limit", "unmeasured_projection"})
 SCOPE_SAFE_RE = re.compile(r"[^\w:./@+-]+", re.UNICODE)
 SECRET_PATTERNS = (
     re.compile(
@@ -43,6 +53,50 @@ SECRET_PATTERNS = (
     re.compile(r"\b(?:sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b"),
     re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", re.DOTALL),
 )
+
+
+def capture_coverage(projection: str, *, reasons: Iterable[str] = ()) -> dict[str, Any]:
+    """Declare observed losses relative to one supported projection, never authority."""
+    ordered = sorted(set(reasons))
+    if not set(ordered) <= _CAPTURE_REASONS:
+        raise ValueError("unsupported capture coverage reason")  # noqa: TRY003
+    status = "complete"
+    if any(reason != "unmeasured_projection" for reason in ordered):
+        status = "partial"
+    elif ordered:
+        status = "unknown"
+    return {
+        "schema": CAPTURE_COVERAGE_SCHEMA,
+        "projection": projection,
+        "unit": _CAPTURE_PROFILES[projection],
+        "status": status,
+        "reasons": ordered,
+    }
+
+
+def capture_coverage_status(metadata: Any) -> str:
+    """Interpret untrusted metadata conservatively without rewriting its payload."""
+    value = metadata.get(CAPTURE_COVERAGE_KEY) if isinstance(metadata, dict) else None
+    if not isinstance(value, dict) or set(value) != {"schema", "projection", "unit", "status", "reasons"}:
+        return "unknown"
+    projection = value["projection"]
+    if (
+        value["schema"] != CAPTURE_COVERAGE_SCHEMA
+        or not isinstance(projection, str)
+        or projection not in _CAPTURE_PROFILES
+        or value["unit"] != _CAPTURE_PROFILES[projection]
+    ):
+        return "unknown"
+    reasons = value["reasons"]
+    if (
+        not isinstance(reasons, list)
+        or not all(isinstance(reason, str) for reason in reasons)
+        or not set(reasons) <= _CAPTURE_REASONS
+        or reasons != sorted(set(reasons))
+    ):
+        return "unknown"
+    expected = capture_coverage(projection, reasons=reasons)
+    return expected["status"] if value == expected else "unknown"
 
 
 def as_bool(value: Any, default: bool = False) -> bool:
@@ -108,7 +162,9 @@ def redact_secrets(text: str) -> str:
     return text
 
 
-def precompress_entries(messages: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+def precompress_entries(
+    messages: list[dict[str, Any]], *, redact: Callable[[str], str] = redact_secrets
+) -> list[tuple[str, dict[str, Any]]]:
     entries: list[tuple[str, dict[str, Any]]] = []
     for message in messages:
         role = str(message.get("role", "")).strip().lower()
@@ -123,7 +179,7 @@ def precompress_entries(messages: list[dict[str, Any]]) -> list[tuple[str, dict[
         fingerprint = hashlib.sha256(
             json.dumps(fingerprint_payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
-        entries.append((fingerprint, {"role": role, "content": redact_secrets(text)}))
+        entries.append((fingerprint, {"role": role, "content": redact(text)}))
     return entries
 
 
@@ -188,65 +244,61 @@ def config_value(config: dict[str, Any], key: str, env_name: str, default: Any =
     return config.get(key, default)
 
 
+def normalize_memory_reference(value: Any) -> dict[str, Any] | None:
+    """Preserve a real Atomic ArtifactRef or {artifact, state_version} snapshot."""
+    if not isinstance(value, dict):
+        return None
+    ref = value.get("artifact", value)
+    if not isinstance(ref, dict):
+        return None
+    revision = ref.get("revision")
+    if (
+        ref.get("family") != "atomic-memory"
+        or not isinstance(ref.get("artifact_id"), str)
+        or not ref["artifact_id"].strip()
+        or not isinstance(revision, int)
+        or isinstance(revision, bool)
+        or revision < 1
+    ):
+        return None
+    artifact = {"family": ref["family"], "artifact_id": ref["artifact_id"], "revision": revision}
+    if "artifact" not in value:
+        return artifact
+    state_version = value.get("state_version")
+    if not isinstance(state_version, int) or isinstance(state_version, bool) or state_version < 0:
+        return None
+    return {"artifact": artifact, "state_version": state_version}
+
+
+def reject_legacy_citation(value: Any) -> None:
+    if isinstance(value, dict) and ("memory_ref" in value or "entry_id" in value):
+        raise ValueError(  # noqa: TRY003
+            "Legacy MemoryCitation is unsupported; use an exact Atomic Memory reference "
+            '{"family": "atomic-memory", "artifact_id": ..., "revision": ...}'
+        )
+
+
 def citation_from_args(args: dict[str, Any]) -> dict[str, Any]:
-    required = ("family", "artifact_id", "revision", "entry_id", "entry_version_id")
-    missing = [key for key in required if key not in args]
-    if missing:
-        raise ValueError(f"Missing required arguments: {', '.join(missing)}")  # noqa: TRY003
-
-    family = str(args["family"]).strip()
-    artifact_id = str(args["artifact_id"]).strip()
-    entry_id = str(args["entry_id"]).strip()
-    entry_version_id = str(args["entry_version_id"]).strip()
-    if not family or not artifact_id or not entry_id or not entry_version_id:
-        raise ValueError("Citation fields must be non-empty")  # noqa: TRY003
-
-    try:
-        revision = int(args["revision"])
-    except (TypeError, ValueError) as error:
-        raise ValueError("revision must be an integer") from error  # noqa: TRY003
-    if revision < 1:
-        raise ValueError("revision must be positive")  # noqa: TRY003
-
-    return {
-        "memory_ref": {"family": family, "artifact_id": artifact_id, "revision": revision},
-        "entry_id": entry_id,
-        "entry_version_id": entry_version_id,
-    }
+    value = args.get("reference", args.get("citation", args))
+    reject_legacy_citation(value)
+    if isinstance(value, dict) and "artifact" not in value and "state_version" in value:
+        value = {
+            "artifact": {key: value.get(key) for key in ("family", "artifact_id", "revision")},
+            "state_version": value["state_version"],
+        }
+    normalized = normalize_memory_reference(value)
+    if normalized is None:
+        raise ValueError("Use an exact Atomic Memory reference")  # noqa: TRY003
+    return normalized
 
 
 def citation_from_response(response: Any) -> dict[str, Any] | None:
     if not isinstance(response, dict):
         return None
-    entry = response.get("entry")
-    citation = entry.get("citation") if isinstance(entry, dict) else None
-    if not isinstance(citation, dict):
-        return None
-    memory_ref = citation.get("memory_ref")
-    if not isinstance(memory_ref, dict):
-        return None
-    family = str(memory_ref.get("family", "")).strip()
-    artifact_id = str(memory_ref.get("artifact_id", "")).strip()
-    entry_id = str(citation.get("entry_id", "")).strip()
-    entry_version_id = str(citation.get("entry_version_id", "")).strip()
-    try:
-        revision = int(memory_ref.get("revision"))
-    except (TypeError, ValueError):
-        return None
-    if not family or not artifact_id or revision < 1 or not entry_id or not entry_version_id:
-        return None
-    return {
-        "memory_ref": {"family": family, "artifact_id": artifact_id, "revision": revision},
-        "entry_id": entry_id,
-        "entry_version_id": entry_version_id,
-    }
-
-
-def entry_identity(citation: Any) -> dict[str, str] | None:
-    if not isinstance(citation, dict):
-        return None
-    entry_id = str(citation.get("entry_id", "")).strip()
-    entry_version_id = str(citation.get("entry_version_id", "")).strip()
-    if not entry_id or not entry_version_id:
-        return None
-    return {"entry_id": entry_id, "entry_version_id": entry_version_id}
+    records = response.get("records")
+    if isinstance(records, list) and len(records) == 1:
+        return normalize_memory_reference(records[0])
+    memory = response.get("memory")
+    if isinstance(memory, dict):
+        return normalize_memory_reference(memory)
+    return normalize_memory_reference(response)

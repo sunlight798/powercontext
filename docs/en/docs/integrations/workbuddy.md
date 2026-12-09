@@ -1,7 +1,7 @@
 ---
-status: community
 title: WorkBuddy
-description: Install the PowerContext WorkBuddy hooks and control its local behavior.
+description: Connect WorkBuddy to PowerContext through hooks, MCP, and Skills, then verify prompt capture, recall, and Handoff tools.
+status: community
 ---
 
 # WorkBuddy
@@ -22,7 +22,7 @@ PowerContext Server over HTTP.
 
 ## Install with the PowerContext CLI
 
-WorkBuddy is not listed by `setup select` or `doctor integrations`; use the dedicated setup and diagnostic commands on this page.
+WorkBuddy supports `setup workbuddy`, `config agent workbuddy`, and `doctor workbuddy`, including multi-agent commands.
 
 The CLI installs the hooks, MCP server, and Skill from a local checkout or a
 GitHub source in one step:
@@ -72,7 +72,10 @@ WORKBUDDY_HOOKS_DIR="${WORKBUDDY_HOOKS_DIR:-$HOME/.workbuddy/hooks}"
 mkdir -p "$WORKBUDDY_HOOKS_DIR"
 cp "$PLUGIN"/hooks/workbuddy_powercontext_hook.py \
    "$PLUGIN"/hooks/workbuddy_settings.py \
+   "$PLUGIN"/hooks/powercontext_client_config.py \
    "$PLUGIN"/hooks/prepared_context.py \
+   "$PLUGIN"/hooks/prompt_privacy.py \
+   "$PLUGIN"/hooks/git_worktree.py \
    "$WORKBUDDY_HOOKS_DIR"/
 cp "$PLUGIN/scripts/workspace_scope.py" \
    "$WORKBUDDY_HOOKS_DIR/powercontext_scope_binding.py"
@@ -167,12 +170,14 @@ The integration has two paths to the same Server:
 - MCP gives WorkBuddy explicit tools to read and maintain Memory, plus an
   explicit Handoff workflow.
 
-The `powercontext-project-context` Skill binds the two paths together. An imperative such as
-`交接`, `交接当前工作`, or `handoff this work` is treated as explicit
-authorization to create one durable Handoff milestone. The Skill inspects the
-current conversation and repository, calls `handoff_current_work`, then
-immediately commits the returned `handoff` member through `commit_handoff`.
-Preview or design requests remain read-only.
+The `powercontext-project-context` Skill guides explicit work transfers. Ordinary `交接`, `交接当前工作`, or
+`handoff this work` requests inspect the conversation and repository, call `handoff_current_work`, and return the
+complete `handoff` member as a temporary carrier. This records the boundary Source, not a durable Handoff Revision.
+The receiver can continue with `selection: "prepared"` and that exact carrier.
+
+Only an explicit durable request such as `commit a durable handoff` or `保存持久交接里程碑` authorizes passing the
+returned carrier unchanged to `commit_handoff`. A committed milestone requires a successful result with an exact
+Revision. Preview or design requests remain read-only; ordinary transfer does not authorize a commit.
 
 The Hook calls `POST /v1/context/prepare` once per prompt, requests an
 8000-byte total budget, strictly validates `powercontext.prepared-context.v1`,
@@ -223,8 +228,8 @@ changing them.
 | `POWERCONTEXT_WORKBUDDY_SCOPE_ID` | Explicit server-owned Scope ID |
 | `POWERCONTEXT_WORKBUDDY_CAPTURE_PROMPTS` | Capture user prompts as Sources (default `true`) |
 | `POWERCONTEXT_WORKBUDDY_FLUSH_ON_CAPTURE` | Flush until the captured Source is processed (testing only, default `false`) |
-| `POWERCONTEXT_WORKBUDDY_REQUEST_TIMEOUT_SECONDS` | Per-request HTTP timeout (default `1.0`) |
-| `POWERCONTEXT_WORKBUDDY_HTTP_BUDGET_SECONDS` | Shared wall-clock budget for one prompt (default `4.0`) |
+| `POWERCONTEXT_WORKBUDDY_REQUEST_TIMEOUT_SECONDS` | Per-request HTTP timeout (default `3.0`) |
+| `POWERCONTEXT_WORKBUDDY_HTTP_BUDGET_SECONDS` | Shared wall-clock budget for one prompt (default `6.0`) |
 | `POWERCONTEXT_WORKBUDDY_FLUSH_MAX_CALLS` | Maximum flush calls (default `4`) |
 
 The hook validates its PowerContext MCP URL and derives the HTTP API base by
@@ -246,6 +251,10 @@ The Server resolves Scope for WorkBuddy in this order:
 Later WorkBuddy sessions in the same workspace reuse that Scope. The `powercontext-project-context` Skill's `--bind-scope`
 operation persists the workspace binding in PowerContext. The workspace path is hashed only as an external binding
 key; the plugin never derives a Scope ID from it.
+
+The workspace is the Git root. A linked Git worktree that has no workspace binding of its own uses its main checkout's
+binding, so a checkout's binding also covers its linked worktrees. Bind inside the worktree to give it a separate
+Scope; binding and clearing there change only the worktree's own binding.
 
 ## Connect to an authenticated local Server
 
@@ -284,7 +293,8 @@ blocking the WorkBuddy session.
 | Server unavailable | Hook recall and capture fail open; the prompt proceeds without injected context. MCP tools report that the service is unavailable |
 | Authentication failure | Hook fails open and emits an `authentication_failed` diagnostic; MCP tools remain unavailable |
 | Empty prepared context | No context is injected; the hook emits an `empty` diagnostic |
-| Version mismatch | Hook fails open and emits a `version_mismatch` diagnostic |
+| Version mismatch: HTTP 404 without an error code | Hook fails open and emits a `version_mismatch` diagnostic |
+| Another HTTP error, including a coded 404 such as `scope_not_found` | Hook fails open and emits an `invalid_response` diagnostic with the status and any error code |
 | Invalid or oversized response | Hook fails open and emits an `invalid_response` diagnostic; nothing is injected |
 | Hook timeout (30 s) | WorkBuddy continues; the hook process is stopped by the outer hook timeout |
 
@@ -295,17 +305,36 @@ blocks normal WorkBuddy work.
 
 For a normal empty result or recall failure, the Hook writes one content-free
 JSON diagnostic to stderr. Outcomes include `empty`, `authentication_failed`,
-`version_mismatch`, `server_unavailable`, and `invalid_response`. The event
-never contains the query, scope, prepared content, citation, response body, or
-authorization value.
+`version_mismatch`, `server_unavailable`, and `invalid_response`. An event for
+an HTTP error can carry `http_status` and, when the Server's error body names
+one, `error_code`. `version_mismatch` means the Server answered HTTP 404 without an
+error code because it does not provide a route the hook requires; install the
+package and plugin from the same ref. An `invalid_response` event with
+`error_code: scope_not_found` means the configured Scope does not exist or no
+binding resolves. The event never contains the query, scope, prepared content,
+citation, response body, or authorization value.
 
 During each prompt you should see the hook's `Syncing PowerContext` status
 message. Verify the whole installation with `powercontext doctor`.
 
-## Uninstall
+## Remove the integration
+
+```bash
+powercontext setup workbuddy --remove
+```
+
+This removes the PowerContext entries from `~/.workbuddy/settings.json` and `~/.workbuddy/mcp.json`. It also deletes the
+hook files, scope resolver, and Skill that setup installed, the stored credential, and the saved WorkBuddy connection.
+Other hooks, MCP servers, and settings stay. See [CLI](../develop/interfaces.md#cli) for what removal keeps.
+
+To undo a manual installation:
 
 1. Remove the `UserPromptSubmit` PowerContext entry from `~/.workbuddy/settings.json`.
 2. Remove the `powercontext` entry from `~/.workbuddy/mcp.json`.
 3. Remove the hook files and the scope resolver from `<WORKBUDDY_HOOKS_DIR>`.
 4. Remove `~/.workbuddy/skills/powercontext-project-context`.
 5. Optionally stop the Server and delete its local data directory.
+
+## Automatic input privacy
+
+See [Automatic prompt privacy](index.md#automatic-prompt-privacy) for this host's capture default, disable control, credential recognition limits and independent read-only query handling. Recognized inputs are skipped for capture; accepted Source content and event identity are not rewritten.

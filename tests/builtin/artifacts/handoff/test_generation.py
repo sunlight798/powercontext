@@ -28,6 +28,11 @@ from powercontext.builtin.artifacts.handoff import (
     LLMHandoffGenerationPipeline,
 )
 from powercontext.builtin.inference import GenerationResult, InvalidInferenceOutputError
+from powercontext.builtin.processing_diagnostics import (
+    ProcessingFailureReason,
+    ProcessingStage,
+    classify_processing_error,
+)
 from powercontext.builtin.sources import ContentSource
 from powercontext.sources import SourceRef
 
@@ -79,6 +84,7 @@ def test_llm_pipeline_maps_only_bounded_evidence_and_preserves_objective() -> No
         draft = await pipeline.generate(
             HandoffGenerationRequest(
                 objective="Complete parser error handling.",
+                rollover_reasons=("host_context_budget", "context_quality"),
                 evidence=(evidence,),
                 max_bytes=4096,
             )
@@ -90,8 +96,10 @@ def test_llm_pipeline_maps_only_bounded_evidence_and_preserves_objective() -> No
         assert draft.next_action.citations == (evidence.citation,)
         assert generator.input is not None
         assert generator.input.objective == draft.objective
+        assert generator.input.rollover_reasons == ("host_context_budget", "context_quality")
         assert generator.input.max_bytes == 4096
         assert generator.input.evidence[0].evidence_id == "source:0"
+        assert "rollover_reasons" not in draft.as_content().model_dump(mode="json")
 
     asyncio.run(scenario())
 
@@ -112,7 +120,7 @@ def test_llm_pipeline_rejects_evidence_outside_the_bounded_request() -> None:
             )
         )
 
-        with pytest.raises(InvalidInferenceOutputError, match="outside the request"):
+        with pytest.raises(InvalidInferenceOutputError, match="outside the request") as raised:
             await pipeline.generate(
                 HandoffGenerationRequest(
                     objective="Complete parser error handling.",
@@ -120,6 +128,11 @@ def test_llm_pipeline_rejects_evidence_outside_the_bounded_request() -> None:
                     max_bytes=4096,
                 )
             )
+        diagnostics = classify_processing_error(raised.value)
+        assert diagnostics is not None
+        assert diagnostics.stage is ProcessingStage.BUSINESS_VALIDATION
+        assert diagnostics.reason is ProcessingFailureReason.INVALID_OUTPUT
+        assert diagnostics.failure_location == "handoff-generation-citation"
 
     asyncio.run(scenario())
 
@@ -140,7 +153,7 @@ def test_llm_pipeline_rejects_uncited_statements() -> None:
             )
         )
 
-        with pytest.raises(InvalidInferenceOutputError, match="does not cite evidence"):
+        with pytest.raises(InvalidInferenceOutputError, match="does not cite evidence") as raised:
             await pipeline.generate(
                 HandoffGenerationRequest(
                     objective="Complete parser error handling.",
@@ -148,5 +161,10 @@ def test_llm_pipeline_rejects_uncited_statements() -> None:
                     max_bytes=4096,
                 )
             )
+        diagnostics = classify_processing_error(raised.value)
+        assert diagnostics is not None
+        assert diagnostics.stage is ProcessingStage.BUSINESS_VALIDATION
+        assert diagnostics.reason is ProcessingFailureReason.INVALID_OUTPUT
+        assert diagnostics.failure_location == "handoff-generation-citation"
 
     asyncio.run(scenario())

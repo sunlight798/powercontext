@@ -13,17 +13,19 @@
 # limitations under the License.
 
 import asyncio
+import gc
 import logging
 import os
 import re
 import shlex
+import weakref
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
-from unittest.mock import AsyncMock
+from typing import NoReturn
 
 import httpx
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
@@ -35,15 +37,20 @@ from pydantic_ai.providers.openai import OpenAIProvider
 import powercontext.builtin.runtime.composition as runtime_composition
 from powercontext.builtin.artifacts.experience import ExperienceCandidateInput
 from powercontext.builtin.artifacts.memory import EmbeddingProfile
-from powercontext.builtin.inference import EmbeddingResult, InferenceConfigurationError
+from powercontext.builtin.authz import AccessControlService
+from powercontext.builtin.inference import EmbeddingResult, InferenceConfigurationError, InferenceUsage
+from powercontext.builtin.inference.errors import InvalidInferenceOutputError
 from powercontext.builtin.inference.pydantic_ai import PydanticAIConfigurationError
 from powercontext.builtin.persistence.database import AsyncDatabase
 from powercontext.builtin.persistence.oceanbase import OceanBaseConfig
 from powercontext.builtin.persistence.seekdb import SeekDBConfig
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
+from powercontext.builtin.processing_diagnostics import (
+    ProcessingDiagnostics,
+    ProcessingFailureReason,
+    attach_diagnostics,
+)
 from powercontext.builtin.runtime import (
-    BuiltinRuntime,
-    ExperienceIncubationResult,
     InferenceConfig,
     MemoryExtractionProfile,
     RuntimeConfig,
@@ -55,8 +62,7 @@ from powercontext.http import (
     ReadinessStatus,
 )
 from powercontext.server.app import create_app
-from powercontext.server.authz import AccessControlService, PrincipalRef
-from powercontext.server.factory import _scheduled_access_runners, create_server_app
+from powercontext.server.factory import create_server_app
 from powercontext.server.settings import (
     AccessControlConfig,
     BearerAuthConfig,
@@ -65,12 +71,7 @@ from powercontext.server.settings import (
 )
 from powercontext.sources import Source
 
-_ACCESS_FAMILIES = "experience:enabled,handoff:enabled,memory:enabled,profile:enabled,prompt:enabled,skill:enabled"
-
-
-class _StartupOnlyAccessControl:
-    async def committed_receipt_identity(self, _scope_id: str, _source_id: str, /) -> None:
-        return None
+_ACCESS_FAMILIES = "atomic-memory:enabled,experience:enabled,handoff:enabled,memory:enabled,profile:enabled,prompt:enabled,skill:enabled"
 
 
 def _access_readiness_checks(
@@ -251,14 +252,14 @@ def test_server_reuses_file_backed_cursor_secret_across_restarts(tmp_path, monke
     first_app = create_server_app(settings=settings)
     with TestClient(first_app) as client:
         scope_id = client.get("/v1/scopes/default").json()["scope_id"]
-        content = {"entries": [{"kind": "working_note", "text": "Verify cursor reuse after restart"}]}
+        content = {"kind": "fact", "text": "Verify cursor reuse after restart"}
         for _ in range(2):
             response = client.post(
                 f"/v1/scopes/{scope_id}/artifacts",
-                json={"family": "memory", "content": content},
+                json={"family": "atomic-memory", "content": content},
             )
             assert response.status_code == 201
-        first_page = client.get(f"/v1/scopes/{scope_id}/artifacts/memory", params={"limit": 1})
+        first_page = client.get(f"/v1/scopes/{scope_id}/artifacts/atomic-memory", params={"limit": 1})
         assert first_page.status_code == 200
         cursor = first_page.json()["next_cursor"]
         assert cursor is not None
@@ -266,12 +267,74 @@ def test_server_reuses_file_backed_cursor_secret_across_restarts(tmp_path, monke
     second_app = create_server_app(settings=settings)
     with TestClient(second_app) as client:
         second_page = client.get(
-            f"/v1/scopes/{scope_id}/artifacts/memory",
+            f"/v1/scopes/{scope_id}/artifacts/atomic-memory",
             params={"limit": 1, "cursor": cursor},
         )
 
     assert second_page.status_code == 200
     assert len(second_page.json()["items"]) == 1
+
+
+def test_server_info_uses_one_durable_identity_across_restarts(tmp_path) -> None:
+    settings = ServerSettings(
+        database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'runtime.db'}"),
+        auth=BearerAuthConfig(enabled=False),
+        mcp=McpConfig(enabled=False),
+    )
+
+    with TestClient(create_server_app(settings=settings)) as client:
+        first = client.get("/v1/server-info")
+    with TestClient(create_server_app(settings=settings)) as client:
+        second = client.get("/v1/server-info")
+
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    assert first.json()["schema_version"] == {"major": 1, "minor": 0}
+    assert first.json()["api_contract_version"] == {"major": 1, "minor": 6}
+
+
+def test_server_startup_fails_when_identity_initialization_fails(tmp_path, monkeypatch) -> None:
+    async def unavailable_identity(_repository):
+        raise OSError("identity backend unavailable")  # noqa: TRY003
+
+    monkeypatch.setattr("powercontext.server.identity.ServerIdentityRepository.initialize", unavailable_identity)
+    app = create_server_app(
+        settings=ServerSettings(
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'runtime.db'}"),
+            auth=BearerAuthConfig(enabled=False),
+            mcp=McpConfig(enabled=False),
+        )
+    )
+
+    with pytest.raises(OSError, match="identity backend unavailable"), TestClient(app):
+        pass
+
+
+def test_servers_sharing_memory_scopes_share_identity_for_the_database_lifetime(tmp_path) -> None:
+    settings = ServerSettings(
+        database=SQLiteConfig(url=f"sqlite+aiosqlite:///file:{tmp_path / 'shared'}?mode=memory&cache=shared&uri=true"),
+        auth=BearerAuthConfig(enabled=False),
+        mcp=McpConfig(enabled=False),
+    )
+
+    with TestClient(create_server_app(settings=settings)) as first:
+        original_id = first.get("/v1/server-info").json()["server_id"]
+        created = first.post(
+            "/v1/scopes",
+            json={"title": "Shared Scope", "summary": "Shared deployment data", "idempotency_key": "shared-scope"},
+        )
+        assert created.status_code == 201
+        scope_id = created.json()["scope_id"]
+        with TestClient(create_server_app(settings=settings)) as second:
+            assert second.get(f"/v1/scopes/{scope_id}").json() == created.json()
+            assert second.get("/v1/server-info").json()["server_id"] == original_id
+
+        assert first.get("/v1/server-info").json()["server_id"] == original_id
+        assert first.get(f"/v1/scopes/{scope_id}").status_code == 200
+
+    with TestClient(create_server_app(settings=settings)) as reopened:
+        assert reopened.get(f"/v1/scopes/{scope_id}").status_code == 404
+        assert reopened.get("/v1/server-info").json()["server_id"] != original_id
 
 
 def test_server_settings_use_configured_workspace_for_default_skill_targets(tmp_path, monkeypatch) -> None:
@@ -370,6 +433,17 @@ def test_env_example_loads_server_settings(monkeypatch) -> None:
     assert settings.inference.embedding_dimension == 1536
 
 
+def test_server_settings_read_both_plugin_host_process_limits(monkeypatch) -> None:
+    # The per-plugin map and the total are separate variables, though "_" also nests settings.
+    monkeypatch.setenv("POWERCONTEXT_SERVER_PLUGIN_HOST_PROCESSES", '{"knowledge-base": 4}')
+    monkeypatch.setenv("POWERCONTEXT_SERVER_PLUGIN_TOTAL_HOST_PROCESSES", "6")
+
+    settings = ServerSettings()
+
+    assert settings.plugin_host_processes == {"knowledge-base": 4}
+    assert settings.plugin_total_host_processes == 6
+
+
 def test_server_settings_select_oceanbase(monkeypatch) -> None:
     url = "mysql+aoceanbase://root:test@127.0.0.1:2881/powercontext?charset=utf8mb4"
     monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_KIND", "oceanbase")
@@ -390,7 +464,7 @@ def test_server_settings_select_embedded_seekdb(tmp_path, monkeypatch) -> None:
 
     assert isinstance(settings.database, SeekDBConfig)
     assert settings.database.path == data_dir / "seekdb"
-    assert settings.database.database == "test"
+    assert settings.database.database == "powercontext"
     assert not data_dir.exists()
 
 
@@ -416,16 +490,65 @@ def test_server_settings_override_embedded_seekdb_path(tmp_path, monkeypatch) ->
 
     assert isinstance(settings.database, SeekDBConfig)
     assert settings.database.path == database_path
-    assert settings.database.database == "test"
+    assert settings.database.database == "powercontext"
 
 
-def test_server_settings_reject_custom_embedded_seekdb_database(tmp_path, monkeypatch) -> None:
+def test_server_settings_accept_custom_embedded_seekdb_database(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_KIND", "seekdb")
     monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_PATH", str(tmp_path / "seekdb"))
     monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_DATABASE", "custom")
 
-    with pytest.raises(ValidationError, match="Input should be 'test'"):
-        ServerSettings()
+    settings = ServerSettings()
+    assert isinstance(settings.database, SeekDBConfig)
+    assert settings.database.database == "custom"
+    assert "database" in settings.database.model_fields_set
+
+
+@pytest.mark.parametrize("source", ["model", "mapping", "environment"])
+@pytest.mark.parametrize("name", [None, "powercontext", "test", "team_context"])
+def test_server_settings_preserve_seekdb_database_choice(tmp_path, monkeypatch, source, name) -> None:
+    values = {"kind": "seekdb", "path": tmp_path / "seekdb"}
+    if name is not None:
+        values["database"] = name
+    original = SeekDBConfig.model_validate(values)
+    original_fields = original.model_fields_set.copy()
+    if source == "model":
+        settings = ServerSettings(database=original)
+    elif source == "mapping":
+        settings = ServerSettings(database=values)  # ty: ignore[invalid-argument-type] Pydantic accepts nested mappings.
+    else:
+        for key, value in values.items():
+            monkeypatch.setenv(f"POWERCONTEXT_SERVER_DATABASE_{key.upper()}", str(value))
+        settings = ServerSettings()
+
+    assert isinstance(settings.database, SeekDBConfig)
+    assert settings.database.database == (name or "powercontext")
+    assert ("database" in settings.database.model_fields_set) is (name is not None)
+    assert settings.database.path == original.path
+    assert original.model_fields_set == original_fields
+
+
+@pytest.mark.parametrize("name", [None, "powercontext", "test", "team_context"])
+def test_server_settings_merge_seekdb_model_with_environment(tmp_path, monkeypatch, name) -> None:
+    monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_DATABASE", "environment_context")
+    monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_PATH", str(tmp_path / "environment"))
+    monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_ECHO", "true")
+    monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_POOL_PRE_PING", "false")
+    original = (
+        SeekDBConfig(path=tmp_path / "seekdb")
+        if name is None
+        else SeekDBConfig(path=tmp_path / "seekdb", database=name)
+    )
+
+    settings = ServerSettings(database=original)
+
+    assert isinstance(settings.database, SeekDBConfig)
+    assert settings.database.database == (name or "environment_context")
+    assert "database" in settings.database.model_fields_set
+    assert settings.database.path == original.path
+    assert settings.database.echo is original.echo
+    assert settings.database.pool_pre_ping is original.pool_pre_ping
+    assert ("database" in original.model_fields_set) is (name is not None)
 
 
 def test_supervisor_uses_primary_database_without_scheduler_sidecar(tmp_path, monkeypatch) -> None:
@@ -444,48 +567,16 @@ def test_supervisor_uses_primary_database_without_scheduler_sidecar(tmp_path, mo
         assert not (data_dir / "scheduler.db").exists()
 
 
-def test_scheduled_experience_owns_only_candidates_created_by_its_incubation() -> None:
-    async def scenario() -> None:
-        result = ExperienceIncubationResult(
-            previous_cursor=0,
-            high_watermark=2,
-            current_cursor=2,
-            source_count=1,
-            candidate_count=1,
-            candidate_ids=("scheduled-candidate",),
-        )
-        incubate = AsyncMock(return_value=result)
-        runtime = SimpleNamespace(
-            experience=SimpleNamespace(for_scope=lambda _scope_id: SimpleNamespace(incubate=incubate))
-        )
-        access = AsyncMock(spec=AccessControlService)
-        settings = ServerSettings(
-            runtime=RuntimeConfig(experience_schedule_seconds=1),
-            access=AccessControlConfig(
-                mode="enforced",
-                background_principal_id="scheduled-experience",
-            ),
-            mcp=McpConfig(enabled=False),
-        )
-        source_runner, experience_runner = _scheduled_access_runners(
-            settings,
-            access,
-            legacy_static_principal=None,
-        )
+def test_server_app_ignores_deprecated_scheduler_path(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("POWERCONTEXT_HOME", str(tmp_path / "powercontext-data"))
+    sidecar = tmp_path / "scheduler.db"
 
-        assert source_runner is None
-        assert experience_runner is not None
-        assert await experience_runner("scope-1", cast(BuiltinRuntime, runtime)) == result
-        access.attest_candidate_owner.assert_awaited_once_with(
-            scope_id="scope-1",
-            candidate_id="scheduled-candidate",
-            family="experience",
-            proposed_owner=PrincipalRef(type="service", id="scheduled-experience"),
-            target=None,
-            idempotency_key="background-candidate-owner:scope-1:scheduled-candidate",
-        )
+    with pytest.warns(DeprecationWarning, match="scheduler_path is ignored"):
+        app = create_server_app(settings=ServerSettings(mcp=McpConfig(enabled=False)), scheduler_path=sidecar)
+    with TestClient(app):
+        pass
 
-    asyncio.run(scenario())
+    assert not sidecar.exists()
 
 
 def test_settings_load_bearer_authentication_without_exposing_token(monkeypatch) -> None:
@@ -582,6 +673,8 @@ def test_server_factory_optionally_requires_bearer_authentication() -> None:
         missing = client.get("/v1/capabilities")
         invalid = client.get("/v1/capabilities", headers={"Authorization": "Bearer wrong"})
         accepted = client.get("/v1/capabilities", headers={"Authorization": "Bearer server-secret"})
+        protected_server_info = client.get("/v1/server-info")
+        accepted_server_info = client.get("/v1/server-info", headers={"Authorization": "Bearer server-secret"})
         protected_metrics = client.get("/metrics")
         accepted_metrics = client.get("/metrics", headers={"Authorization": "Bearer server-secret"})
         liveness = client.get("/health/live")
@@ -599,6 +692,8 @@ def test_server_factory_optionally_requires_bearer_authentication() -> None:
     }
     assert invalid.status_code == 401
     assert accepted.status_code == 200
+    assert protected_server_info.status_code == 401
+    assert accepted_server_info.status_code == 200
     assert protected_metrics.status_code == 401
     assert accepted_metrics.status_code == 200
     assert liveness.status_code == 200
@@ -613,11 +708,11 @@ def test_enforced_mode_fails_closed_if_the_authorization_provider_disappears(tmp
             database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'runtime.db'}"),
             mcp=McpConfig(enabled=False),
         ),
-        access_control=cast(AccessControlService, _StartupOnlyAccessControl()),
     )
     headers = {"Authorization": "Bearer server-secret"}
 
     with TestClient(app) as client:
+        assert isinstance(app.state.access_control, AccessControlService)
         app.state.access_control = None
         readiness = client.get("/health/ready")
         protected = (
@@ -942,6 +1037,11 @@ def test_server_provider_cache_shares_refreshes_and_retries_transient_failures_s
     monkeypatch,
     tmp_path,
 ) -> None:
+    async def ready_database(_database: AsyncDatabase) -> None:
+        pass
+
+    # Provider-cache behavior is independent of the database probe's real-time deadline.
+    monkeypatch.setattr(AsyncDatabase, "ping", ready_database)
     now = [0.0]
     monkeypatch.setattr("powercontext.builtin.runtime.readiness.monotonic", lambda: now[0])
     embedding = _SequencedEmbeddingModel(
@@ -973,10 +1073,12 @@ def test_server_provider_cache_shares_refreshes_and_retries_transient_failures_s
             now[0] = 330
             refreshed_ready = await client.get("/health/ready")
 
-        assert cached_transient.json()["status"] == "degraded"
-        assert all(response.json()["status"] == "ready" for response in refreshed)
-        assert cached_ready.json()["status"] == "ready"
-        assert refreshed_ready.json()["status"] == "ready"
+        assert cached_transient.json()["status"] == "degraded", cached_transient.json()
+        assert all(response.json()["status"] == "ready" for response in refreshed), [
+            response.json() for response in refreshed
+        ]
+        assert cached_ready.json()["status"] == "ready", cached_ready.json()
+        assert refreshed_ready.json()["status"] == "ready", refreshed_ready.json()
 
     asyncio.run(scenario())
 
@@ -986,11 +1088,11 @@ def test_server_provider_cache_shares_refreshes_and_retries_transient_failures_s
 def test_server_factory_reports_missing_embedding_api_prefix_as_degraded(caplog, monkeypatch, tmp_path) -> None:
     now = [0.0]
     monkeypatch.setattr("powercontext.builtin.runtime.readiness.monotonic", lambda: now[0])
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    def reject(request: httpx.Request) -> httpx.Response:
+    def reject(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(
+        return httpx2.Response(
             404,
             json={
                 "error": {
@@ -1004,7 +1106,7 @@ def test_server_factory_reports_missing_embedding_api_prefix_as_degraded(caplog,
     provider = OpenAIProvider(
         base_url="https://provider.example",
         api_key="secret-api-key",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(reject)),
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(reject)),
     )
     monkeypatch.setattr("pydantic_ai.providers.infer_provider", lambda _name: provider)
     app = create_server_app(
@@ -1059,6 +1161,34 @@ def test_unhandled_errors_return_the_server_request_id() -> None:
 
     assert response.status_code == 500
     assert re.fullmatch(r"[0-9a-f]{16}", response.headers["X-PowerContext-Request-ID"])
+
+
+def test_prepare_context_keeps_the_four_field_envelope_without_receipt_opt_in(tmp_path) -> None:
+    """Every Host validator compares the key set exactly, so an injected response cannot grow a fifth field.
+
+    ``include_receipt`` is opt-in. A keyword-only deployment still reports completed FTS retrieval.
+    """
+
+    app = create_server_app(
+        settings=ServerSettings(
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'runtime.db'}"),
+            mcp=McpConfig(enabled=False),
+        )
+    )
+
+    with TestClient(app) as client:
+        scope_id = client.get("/v1/scopes/default").json()["scope_id"]
+        plain = client.post("/v1/context/prepare", json={"scope_id": scope_id, "query": "alpha beta"})
+        explained = client.post(
+            "/v1/context/prepare",
+            json={"scope_id": scope_id, "query": "alpha beta", "include_receipt": True},
+        )
+
+    assert plain.status_code == 200
+    assert explained.status_code == 200
+    assert set(plain.json()) == {"schema", "status", "content", "content_bytes"}
+    assert set(explained.json()) == {"schema", "status", "content", "content_bytes", "receipt"}
+    assert explained.json()["receipt"]["retrieval"]["rounds"][0]["retained"] is True
 
 
 def test_prepare_context_rejects_memory_specific_tuning_fields(tmp_path) -> None:
@@ -1220,6 +1350,57 @@ def test_application_failure_log_uses_operation_context(caplog) -> None:
     assert record.exc_info is not None
 
 
+@pytest.mark.parametrize(
+    ("path", "reason"),
+    [
+        ("/v1/memory/flush", ProcessingFailureReason.SCHEMA_INVALID),
+        ("/v1/memory/flush", ProcessingFailureReason.OUTPUT_TRUNCATED),
+        ("/v1/handoff/prepare", None),
+    ],
+)
+def test_invalid_inference_output_returns_redacted_503(
+    caplog, path: str, reason: ProcessingFailureReason | None
+) -> None:
+    async def fail(*args, **kwargs) -> NoReturn:
+        error = InvalidInferenceOutputError("generation", "private-inference-output")
+        if reason is None:
+            raise error
+        error.usage = InferenceUsage(requests=1, target_model="private-inference-model")
+        diagnostics = ProcessingDiagnostics(
+            reason=reason,
+            provider_request_id="private-inference-provider-id",
+            finish_reason="private-inference-finish-reason",
+        )
+        raise attach_diagnostics(error, diagnostics) from RuntimeError("private-inference-cause")
+
+    scoped = SimpleNamespace(flush=fail, prepare=fail)
+    family = SimpleNamespace(for_scope=lambda _scope_id: scoped)
+    app = create_app(application=SimpleNamespace(atomic_memory=family, handoff=family))
+    payload: dict[str, object] = {"scope_id": "scope-a"}
+    if path == "/v1/handoff/prepare":
+        payload.update(
+            objective="Continue the work",
+            evidence=[{"kind": "source", "source_ref": {"name": "content", "source_id": "source-a"}}],
+        )
+
+    with caplog.at_level(logging.ERROR, logger="powercontext.server.app"), TestClient(app) as client:
+        response = client.post(path, json=payload)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": {"code": "invalid_model_output", "message": "Model output failed validation.", "details": None}
+    }
+    assert response.headers["X-PowerContext-Request-ID"]
+    record = next(
+        record for record in caplog.records if getattr(record, "event", None) == "application.operation.completed"
+    )
+    assert record.outcome == "failure"
+    assert record.error_code == "invalid_model_output"
+    assert record.exc_info is None
+    assert "private-inference-" not in caplog.text
+    assert "private-inference-" not in str(vars(record))
+
+
 def test_logging_failure_does_not_change_the_response(monkeypatch) -> None:
     def fail() -> Capabilities:
         raise RuntimeError("boom")
@@ -1234,3 +1415,55 @@ def test_logging_failure_does_not_change_the_response(monkeypatch) -> None:
 
     assert response.status_code == 500
     assert re.fullmatch(r"[0-9a-f]{16}", response.headers["X-PowerContext-Request-ID"])
+
+
+def test_server_settings_keep_explicit_legacy_seekdb_database(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_KIND", "seekdb")
+    monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_PATH", str(tmp_path / "seekdb"))
+    monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_DATABASE", "test")
+    settings = ServerSettings()
+    assert isinstance(settings.database, SeekDBConfig)
+    assert settings.database.database == "test"
+    assert "database" in settings.database.model_fields_set
+
+
+def test_server_settings_default_oceanbase_database(monkeypatch) -> None:
+    monkeypatch.setenv("POWERCONTEXT_SERVER_DATABASE_KIND", "oceanbase")
+    monkeypatch.setenv(
+        "POWERCONTEXT_SERVER_DATABASE_URL", "mysql+aoceanbase://user:password@localhost:2881/?charset=utf8mb4"
+    )
+    settings = ServerSettings()
+    assert isinstance(settings.database, OceanBaseConfig)
+    assert "/powercontext?charset=utf8mb4" in settings.database.url.get_secret_value()
+
+
+def test_rejected_domain_requests_do_not_retain_closed_applications(tmp_path, caplog):
+    def reject_request(index):
+        app = create_server_app(
+            settings=ServerSettings(
+                database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / f'rejected-{index}.db'}"),
+                mcp=McpConfig(enabled=False),
+            )
+        )
+        with TestClient(app) as client:
+            runtime = app.state.application
+            references = (weakref.ref(app), weakref.ref(runtime), weakref.ref(runtime.primary_database))
+            response = client.post(
+                "/v1/scopes",
+                json={
+                    "title": "Rejected scope",
+                    "summary": "Duplicate context references",
+                    "idempotency_key": "rejected-scope",
+                    "context_references": ["scope-one", "scope-one"],
+                },
+            )
+            assert response.status_code == 422, response.text
+            assert response.json()["error"]["code"] == "invalid_request"
+        return references
+
+    # Pytest's captured exception records deliberately retain their tracebacks.
+    # Exercise request ownership independently of that diagnostic retention.
+    with caplog.at_level(logging.CRITICAL, logger="powercontext.server.app"):
+        references = [reference for index in range(3) for reference in reject_request(index)]
+    gc.collect()
+    assert all(reference() is None for reference in references)

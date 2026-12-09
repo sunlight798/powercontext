@@ -36,7 +36,7 @@ Assign named maintainers and link producer work before the corresponding phase e
 | Platform | Proposed status | Qualification |
 | --- | --- | --- |
 | Windows 11 x64 + SQLite | First target; current project Windows support is experimental | Signed standard-user install, WebView2 absent/present, Credential Manager, Task Scheduler/login, notifications/activation, non-ASCII paths |
-| macOS | Follow-up | Named architectures, Keychain, LaunchAgent, signing/notarization, WebView/notification behavior |
+| macOS 15.0+ (Apple Silicon and Intel) | Internal native preview; release qualification open | Minimum-version WebKit, Keychain, LaunchAgent, signing/notarization, WebView/notification behavior |
 | Linux | Follow-up per distro/desktop | WebKitGTK/system libraries, Secret Service, systemd session, tray, package/activation |
 
 Windows ARM and Windows embedded seekdb are excluded. Compiling a framework does not qualify a platform. P0 names
@@ -150,3 +150,23 @@ claims of implemented functionality or a reason to withhold this design from rev
 | Which Server versions work, and how do restore/clone affect identity? | D1 explicit versions/lifecycle; qualify 1.0.0 as legacy candidate | P0 contract agreement before dependent controls |
 | Who supplies installation/delivery and when? | D3–D6 producers own schemas/recovery; no private desktop replacement | Before P3/P4 commitments |
 | How fast and small must the complete product be? | Measure named hardware, publish numeric budgets including Python/WebView | P0 exit before P2 expansion |
+
+## macOS internal preview
+
+The native shell supports Keychain, macOS local navigation, bounded diagnostic process groups and
+app/DMG packaging. The bundle and native deployment target require macOS 15.0 or later. The frontend
+targets Safari 18 for JavaScript syntax and CSS minification to match macOS 15.0's system WKWebView.
+The Windows target is Edge 111 for Evergreen WebView2. See the
+[macOS build instructions](https://github.com/oceanbase/powercontext/blob/master/desktop/README.md#build-on-macos).
+
+For [#2109](https://github.com/oceanbase/powercontext/issues/2109), install from the exact signed and
+notarized DMG as a standard user on clean macOS 15.0 hosts with the corresponding system WebKit, covering
+Apple Silicon and Intel separately. Open the connection dialog, check and activate a qualified Server
+connection, browse Memories in an exact Scope, record a memory there, and verify it by search and
+exact readback. Check for missing browser APIs and broken styles in those flows. For each run, record
+the source commit, Desktop version, package and resource digests, Server version, OS build, WebKit
+version, architecture, owner, steps, and results. CI builds on Apple Silicon and Intel. Builds and
+runs on newer macOS versions do not satisfy this minimum-version check.
+Signing, notarization, clean-machine installation, IME, accessibility and installed-app credential
+prompts remain qualification requirements.
+No LaunchAgent installation or independent Server management is added.

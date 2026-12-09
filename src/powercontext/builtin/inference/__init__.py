@@ -18,9 +18,25 @@ Pydantic AI remains optional and is imported only from
 ``powercontext.builtin.inference.pydantic_ai``.
 """
 
+from powercontext.builtin.inference.budget import (
+    GENERATION_OPERATIONS,
+    AdmissionDecision,
+    AdmissionPhase,
+    BudgetDimension,
+    BudgetProvenance,
+    BudgetUnit,
+    ContextSemantics,
+    EffectiveRequestBudget,
+    RequestEstimate,
+    admit_request,
+    raise_if_rejected,
+    resolve_request_budget,
+)
 from powercontext.builtin.inference.errors import (
+    InferenceBudgetExceededError,
     InferenceConfigurationError,
     InferenceError,
+    InferencePrivacyError,
     InferenceTimeoutError,
     InferenceUnavailableError,
     InvalidInferenceOutputError,
@@ -31,22 +47,49 @@ from powercontext.builtin.inference.models import (
     GenerationResult,
     InferenceUsage,
 )
-from powercontext.builtin.inference.protocols import EmbeddingModel, StructuredGenerator
-from powercontext.builtin.inference.tokens import TokenEstimator, TokenEstimatorProfile, character_token_estimator
+from powercontext.builtin.inference.protocols import (
+    EmbeddingModel,
+    QueryEmbeddingModel,
+    StructuredGenerator,
+    embed_query,
+)
+from powercontext.builtin.inference.tokens import (
+    TokenEstimator,
+    TokenEstimatorProfile,
+    character_token_estimator,
+    resolve_token_estimator,
+)
 
 __all__ = [
+    "GENERATION_OPERATIONS",
+    "AdmissionDecision",
+    "AdmissionPhase",
+    "BudgetDimension",
+    "BudgetProvenance",
+    "BudgetUnit",
+    "ContextSemantics",
+    "EffectiveRequestBudget",
     "EmbeddingModel",
     "EmbeddingResult",
     "EmbeddingVector",
     "GenerationResult",
+    "InferenceBudgetExceededError",
     "InferenceConfigurationError",
     "InferenceError",
+    "InferencePrivacyError",
     "InferenceTimeoutError",
     "InferenceUnavailableError",
     "InferenceUsage",
     "InvalidInferenceOutputError",
+    "QueryEmbeddingModel",
+    "RequestEstimate",
     "StructuredGenerator",
     "TokenEstimator",
     "TokenEstimatorProfile",
+    "admit_request",
     "character_token_estimator",
+    "embed_query",
+    "raise_if_rejected",
+    "resolve_request_budget",
+    "resolve_token_estimator",
 ]

@@ -22,7 +22,6 @@ from contextlib import asynccontextmanager
 import httpx
 import pytest
 
-from powercontext.builtin.artifacts.memory import MemoryService
 from powercontext.builtin.artifacts.topic_memory import (
     TopicMemoryContent,
     TopicMemoryDraft,
@@ -32,18 +31,18 @@ from powercontext.builtin.artifacts.topic_memory import (
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
 from powercontext.builtin.runtime import BuiltinConfig, InvalidRuntimeRequestError, open_builtin_contexts
 from powercontext.builtin.runtime import PrepareContextRequest as RuntimePrepareContextRequest
+from powercontext.builtin.runtime.atomic_memory import ScopedAtomicMemory
 from powercontext.client import PowerContextClient
 from powercontext.http import (
-    ApproveArtifactCandidateRequest,
+    ApproveCandidateRequest,
     CaptureContentSourceRequest,
     CreateScopeRequest,
     ExperienceProposal,
-    GetMemoryEntryRequest,
     MemorySearchMode,
     PrepareContextRequest,
     ProposeExperienceRequest,
     RememberMemoryRequest,
-    ReviseMemoryEntryRequest,
+    ReplaceArtifactRequest,
     SearchMemoryRequest,
 )
 from powercontext.server.factory import create_server_app
@@ -51,14 +50,13 @@ from powercontext.server.settings import McpConfig, MetricsConfig, ServerSetting
 
 
 @asynccontextmanager
-async def _server(tmp_path):
+async def _server(tmp_path, *, database=None):
     app = create_server_app(
         settings=ServerSettings(
-            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'assembly.db'}"),
+            database=database or SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'assembly.db'}"),
             mcp=McpConfig(enabled=False),
             metrics=MetricsConfig(enabled=False),
         ),
-        scheduler_path=tmp_path / "scheduler.db",
     )
     async with (
         app.router.lifespan_context(app),
@@ -75,8 +73,8 @@ async def _server(tmp_path):
         )
 
 
-async def _seed_topics(database, scope_ids, embedding_model=None):
-    async with open_builtin_contexts(BuiltinConfig(database=database), embedding_model=embedding_model) as contexts:
+async def _seed_topics(config: BuiltinConfig, scope_ids, embedding_model=None):
+    async with open_builtin_contexts(config, embedding_model=embedding_model) as contexts:
         for scope_id in scope_ids:
             content = TopicMemoryContent(
                 title=f"OpenAPI client topic in {scope_id}",
@@ -118,7 +116,7 @@ def test_quoted_operator_queries_preserve_identifiers_in_search_and_prepared_con
             )
             prepared = await client.prepare_context(PrepareContextRequest(scope_id=scope.scope_id, query=query))
 
-            assert [hit.text for hit in found.hits] == [operators]
+            assert [hit.memory.text for hit in found.hits] == [operators]
             assert prepared.content is not None
             assert operators in prepared.content
             assert arithmetic not in prepared.content
@@ -126,9 +124,42 @@ def test_quoted_operator_queries_preserve_identifiers_in_search_and_prepared_con
     asyncio.run(scenario())
 
 
+def test_multibyte_query_stays_within_the_contract_bound_for_search_and_prepared_context(tmp_path):
+    """A query inside the contract's character bound must not meet the storage byte bound.
+
+    Both ``/v1/memory/search`` and ``/v1/context/prepare`` accept a query of up to 8192
+    characters. The retrieval path once normalized that query through the durable entry
+    body normalizer, whose 8192-byte limit rejected 2731 non-ASCII characters -- 8193
+    UTF-8 bytes, still inside the character bound -- as an internal Server failure.
+    """
+
+    async def scenario():
+        async with _server(tmp_path) as (_, _, client):
+            scope = await client.create_scope(
+                CreateScopeRequest(title="Multibyte query", summary="Character bound", idempotency_key="query-bound")
+            )
+            await client.remember_memory(
+                RememberMemoryRequest(scope_id=scope.scope_id, kind="fact", text="Budget review is on Thursday.")
+            )
+
+            query = "界" * 2731
+            assert len(query) < 8192
+            assert len(query.encode("utf-8")) > 8192
+
+            found = await client.search_memory(
+                SearchMemoryRequest(scope_id=scope.scope_id, query=query, mode=MemorySearchMode.FTS)
+            )
+            prepared = await client.prepare_context(PrepareContextRequest(scope_id=scope.scope_id, query=query))
+
+            assert found.hits == []
+            assert prepared.content is None
+
+    asyncio.run(scenario())
+
+
 def test_client_assembles_approved_evidence_and_preserves_exact_memory_versions(tmp_path, monkeypatch):
     async def scenario():
-        async with _server(tmp_path) as (_, transport, client):
+        async with _server(tmp_path) as (runtime, transport, client):
             scope = await client.create_scope(
                 CreateScopeRequest(
                     title="Assembly",
@@ -137,7 +168,9 @@ def test_client_assembles_approved_evidence_and_preserves_exact_memory_versions(
                 )
             )
             scope_id = scope.scope_id
-            await _seed_topics(SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'assembly.db'}"), [scope_id])
+            await _seed_topics(
+                BuiltinConfig(database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'assembly.db'}")), [scope_id]
+            )
             profile = await transport.post(
                 f"/v1/scopes/{scope_id}/artifacts",
                 json={"family": "profile", "content": {"content": "Prefers concise Chinese explanations."}},
@@ -150,8 +183,8 @@ def test_client_assembles_approved_evidence_and_preserves_exact_memory_versions(
                     text="Regenerate the OpenAPI client before contract tests.",
                 )
             )
-            assert remembered.entry is not None
-            citation = remembered.entry.citation
+            assert len(remembered.records) == 1
+            citation = remembered.records[0].artifact
             source = await client.capture_content_source(
                 CaptureContentSourceRequest(
                     scope_id=scope_id,
@@ -187,15 +220,24 @@ def test_client_assembles_approved_evidence_and_preserves_exact_memory_versions(
             pending = await client.prepare_context(request)
             assert pending.content is not None
             assert "## Experience" not in pending.content
-            await client.approve_artifact_candidate(
-                ApproveArtifactCandidateRequest(
+            await client.approve_candidate(
+                ApproveCandidateRequest(
                     scope_id=scope_id,
                     candidate_id=candidate.candidate_id,
                     expected_version=candidate.version,
                 )
             )
-            prepared = await client.prepare_context(request)
+            prepared = await client.prepare_context(request.model_copy(update={"include_receipt": True}))
             assert prepared.content is not None
+            assert prepared.receipt is not None
+            assert [item.kind for item in prepared.receipt.selected] == [
+                "profile",
+                "topic-memory",
+                "experience",
+                "atomic-memory",
+            ]
+            assert all(item.artifact_address.scope_id == scope_id for item in prepared.receipt.selected)
+            assert all(item.rendered_bytes > 0 for item in prepared.receipt.selected)
             assert prepared.content.index("## Profile") < prepared.content.index("## Topic Memory")
             assert prepared.content.index("## Topic Memory") < prepared.content.index("## Experience")
             assert 'Artifact: family="topic-memory", id="assembly-topic", revision=1' in prepared.content
@@ -203,19 +245,27 @@ def test_client_assembles_approved_evidence_and_preserves_exact_memory_versions(
             assert "Prefers concise Chinese explanations." in prepared.content
             assert 'Artifact: family="profile", id="profile", revision=1' in prepared.content
             assert prepared.content.index("## Experience") < prepared.content.index("## Memory")
-            assert citation.entry_version_id in prepared.content
+            assert (
+                f'Artifact: family="atomic-memory", id="{citation.artifact_id}", revision={citation.revision}'
+                in prepared.content
+            )
             assert prepared.content_bytes == len(prepared.content.encode("utf-8")) <= request.max_bytes
 
-            await client.revise_memory_entry(
-                ReviseMemoryEntryRequest(
-                    scope_id=scope_id,
-                    citation=citation,
-                    kind="constraint",
-                    text="OpenAPI validation now also includes generated JS.",
-                )
+            head = await transport.get(f"/v1/scopes/{scope_id}/artifacts/atomic-memory/{citation.artifact_id}")
+            head.raise_for_status()
+            await client.replace_artifact(
+                scope_id,
+                citation.family,
+                citation.artifact_id,
+                ReplaceArtifactRequest.model_validate({
+                    "content": {"kind": "constraint", "text": "OpenAPI validation now also includes generated JS."}
+                }),
+                expected_etag=head.headers["ETag"],
             )
-            exact = await client.get_memory_entry(GetMemoryEntryRequest(scope_id=scope_id, citation=citation))
-            assert exact.text == remembered.entry.text
+            exact = await client.get_artifact_revision(
+                scope_id, citation.family, citation.artifact_id, citation.revision
+            )
+            assert exact.content["text"] == remembered.records[0].text
 
             legacy = await client.prepare_context(PrepareContextRequest(scope_id=scope_id, query="OpenAPI client"))
             assert legacy.content is not None
@@ -241,11 +291,36 @@ def test_client_assembles_approved_evidence_and_preserves_exact_memory_versions(
                 "content": None,
                 "content_bytes": 0,
             }
+            with_receipt = await transport.post(
+                "/v1/context/prepare",
+                json={
+                    "scope_id": scope_id,
+                    "query": "OpenAPI",
+                    "assembly": {"sections": []},
+                    "include_receipt": True,
+                },
+            )
+            assert with_receipt.status_code == 200
+            assert {key: value for key, value in with_receipt.json().items() if key != "receipt"} == empty.json()
+            assert with_receipt.json()["receipt"]["retrieval"]["searches"] == []
+
+            async def reject_referenced_scopes(_scope_ids):
+                raise PermissionError
+
+            isolated = await runtime.context.for_scope(scope_id).prepare(
+                RuntimePrepareContextRequest.model_validate({
+                    "query": "OpenAPI",
+                    "assembly": {"sections": []},
+                    "include_receipt": True,
+                }),
+                authorize_scopes=reject_referenced_scopes,
+            )
+            assert isolated.status == "empty" and isolated.receipt is not None
 
             async def unavailable_memory(*args, **kwargs):
                 raise RuntimeError("Excluded Memory backend is unavailable")  # noqa: TRY003
 
-            monkeypatch.setattr(MemoryService, "search", unavailable_memory)
+            monkeypatch.setattr(ScopedAtomicMemory, "search", unavailable_memory)
             experience_only = await client.prepare_context(
                 PrepareContextRequest.model_validate({
                     "scope_id": scope_id,
@@ -271,14 +346,14 @@ def test_topic_only_assembly_searches_current_scope_and_skips_other_families(tmp
                 )
             )
             await _seed_topics(
-                SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'assembly.db'}"),
+                BuiltinConfig(database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'assembly.db'}")),
                 [shared.scope_id, current.scope_id],
             )
 
             async def unavailable(*args, **kwargs):
                 raise RuntimeError("Unselected backend is unavailable")  # noqa: TRY003
 
-            monkeypatch.setattr(MemoryService, "search", unavailable)
+            monkeypatch.setattr(ScopedAtomicMemory, "search", unavailable)
             monkeypatch.setattr(runtime, "_experience_recall", unavailable)
             assert runtime.profiles is not None
             monkeypatch.setattr(runtime.profiles, "latest", unavailable)
@@ -347,7 +422,7 @@ def test_configured_assembly_total_limit_applies_before_recall(tmp_path, monkeyp
             legacy = await client.prepare_context(
                 PrepareContextRequest(scope_id=scope.scope_id, query="OpenAPI assembly")
             )
-            assert legacy.content is not None and legacy.content.count('"entry_id"') == 8
+            assert legacy.content is not None and legacy.content.count('"artifact_ref"') == 8
             sections = [{"family": "profile", "limit": 1}, {"family": "memory", "limit": 1 if max_entries == 1 else 8}]
             request = PrepareContextRequest.model_validate({
                 "scope_id": scope.scope_id,
@@ -358,14 +433,14 @@ def test_configured_assembly_total_limit_applies_before_recall(tmp_path, monkeyp
                 prepared = await client.prepare_context(request)
                 assert prepared.content is not None
                 assert prepared.content.count("Artifact: family=") == 9
-                assert prepared.content.count('family="memory"') == 8
+                assert prepared.content.count('family="atomic-memory"') == 8
                 assert prepared.content_bytes == len(prepared.content.encode("utf-8")) <= request.max_bytes
             else:
 
                 async def unavailable(*args, **kwargs):
                     raise RuntimeError("Recall must not run for an oversized assembly")  # noqa: TRY003
 
-                monkeypatch.setattr(MemoryService, "search", unavailable)
+                monkeypatch.setattr(ScopedAtomicMemory, "search", unavailable)
                 assert runtime.profiles is not None
                 monkeypatch.setattr(runtime.profiles, "latest", unavailable)
                 rejected = await transport.post("/v1/context/prepare", json=request.model_dump(mode="json"))
@@ -430,7 +505,7 @@ def test_excluded_recall_source_failure_does_not_affect_selected_memory(tmp_path
             async def no_memory(*args, **kwargs):
                 raise RuntimeError("Excluded Memory backend is unavailable")  # noqa: TRY003
 
-            monkeypatch.setattr(MemoryService, "search", no_memory)
+            monkeypatch.setattr(ScopedAtomicMemory, "search", no_memory)
             empty = await transport.post(
                 "/v1/context/prepare",
                 json={
@@ -472,7 +547,7 @@ def test_profile_selection_reads_only_current_and_direct_scopes_without_search(t
             async def unavailable(*args, **kwargs):
                 raise RuntimeError("Unselected search backend is unavailable")  # noqa: TRY003
 
-            monkeypatch.setattr(MemoryService, "search", unavailable)
+            monkeypatch.setattr(ScopedAtomicMemory, "search", unavailable)
             monkeypatch.setattr(runtime, "_experience_recall", unavailable)
             monkeypatch.setattr(runtime, "_topic_memory_search", unavailable)
             assert runtime.profiles is not None
@@ -533,7 +608,7 @@ def test_prepare_profile_uses_committed_head_across_review_and_replacement(tmp_p
             assert pending.status_code == 200 and pending.json()["status"] == "review_pending"
             assert (await client.prepare_context(request)).status == "empty"
             approved = await transport.post(
-                "/v1/artifact-candidates/approve",
+                "/v1/candidates/approve",
                 json={
                     "scope_id": scope.scope_id,
                     "candidate_id": pending.json()["candidate_id"],

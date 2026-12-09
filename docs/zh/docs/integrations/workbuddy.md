@@ -1,7 +1,7 @@
 ---
-status: community
 title: WorkBuddy
-description: 安装 PowerContext WorkBuddy hooks 并控制其本地行为。
+description: 通过 Hook、MCP 与 Skill 将 WorkBuddy 接入 PowerContext，检查提示词采集、召回和 Handoff 工具。
+status: community
 ---
 
 # WorkBuddy
@@ -21,7 +21,7 @@ description: 安装 PowerContext WorkBuddy hooks 并控制其本地行为。
 
 ## 使用 PowerContext CLI 安装
 
-WorkBuddy 不在 `setup select` 或 `doctor integrations` 的宿主目录中，使用本页的独立安装和诊断命令。
+WorkBuddy 支持 `setup workbuddy`、`config agent workbuddy` 和 `doctor workbuddy`，也可与其他 Agent 一起操作。
 
 CLI 可以从本地 checkout 或 GitHub 源一键安装 hooks、MCP Server 和 Skill：
 
@@ -66,7 +66,10 @@ WORKBUDDY_HOOKS_DIR="${WORKBUDDY_HOOKS_DIR:-$HOME/.workbuddy/hooks}"
 mkdir -p "$WORKBUDDY_HOOKS_DIR"
 cp "$PLUGIN"/hooks/workbuddy_powercontext_hook.py \
    "$PLUGIN"/hooks/workbuddy_settings.py \
+   "$PLUGIN"/hooks/powercontext_client_config.py \
    "$PLUGIN"/hooks/prepared_context.py \
+   "$PLUGIN"/hooks/prompt_privacy.py \
+   "$PLUGIN"/hooks/git_worktree.py \
    "$WORKBUDDY_HOOKS_DIR"/
 cp "$PLUGIN/scripts/workspace_scope.py" \
    "$WORKBUDDY_HOOKS_DIR/powercontext_scope_binding.py"
@@ -153,9 +156,12 @@ powercontext doctor
   独立地把提示词采集为 Source 证据；
 - MCP 为 WorkBuddy 提供读取和维护 Memory 的显式工具，以及明确的 Handoff 工作流。
 
-`powercontext-project-context` Skill 把两条路径连接起来。诸如 `交接`、`交接当前工作` 或 `handoff this work`
-这样的指令会被视为创建持久交接里程碑的明确授权。Skill 会检查当前对话和仓库，调用
-`handoff_current_work`，然后通过 `commit_handoff` 立即提交返回的 `handoff`。预览或设计类请求保持只读。
+`powercontext-project-context` Skill 指导显式工作交接。对于 `交接`、`交接当前工作` 或 `handoff this work`
+等普通请求，Skill 检查当前对话和仓库，调用 `handoff_current_work`，并返回完整 `handoff` 成员作为临时载体。
+该操作记录 boundary Source，不会创建持久 Handoff Revision；接收方可通过 `selection: "prepared"` 和该精确载体继续。
+
+只有 `保存持久交接里程碑` 或 `commit a durable handoff` 等明确请求，才授权将返回载体原样传给 `commit_handoff`。
+必须成功返回精确 Revision，才能报告里程碑已提交。预览或设计请求保持只读；普通交接不授权提交。
 
 WorkBuddy 开始分析提示词前，Hook 只调用一次 `POST /v1/context/prepare`，请求 8000-byte 总预算。它
 严格校验 `powercontext.prepared-context.v1`，并原样注入返回内容。Runtime 负责把 Memory 内容标记为
@@ -196,8 +202,8 @@ export POWERCONTEXT_WORKBUDDY_FLUSH_ON_CAPTURE=true
 | `POWERCONTEXT_WORKBUDDY_SCOPE_ID` | 显式的服务端 Scope ID |
 | `POWERCONTEXT_WORKBUDDY_CAPTURE_PROMPTS` | 是否把用户提示词采集为 Source（默认 `true`） |
 | `POWERCONTEXT_WORKBUDDY_FLUSH_ON_CAPTURE` | 是否等待采集的 Source 被处理（仅测试，默认 `false`） |
-| `POWERCONTEXT_WORKBUDDY_REQUEST_TIMEOUT_SECONDS` | 单次 HTTP 请求超时（默认 `1.0`） |
-| `POWERCONTEXT_WORKBUDDY_HTTP_BUDGET_SECONDS` | 单个提示词共享的墙钟预算（默认 `4.0`） |
+| `POWERCONTEXT_WORKBUDDY_REQUEST_TIMEOUT_SECONDS` | 单次 HTTP 请求超时（默认 `3.0`） |
+| `POWERCONTEXT_WORKBUDDY_HTTP_BUDGET_SECONDS` | 单个提示词共享的墙钟预算（默认 `6.0`） |
 | `POWERCONTEXT_WORKBUDDY_FLUSH_MAX_CALLS` | 最大 flush 调用次数（默认 `4`） |
 
 Hook 会校验其 PowerContext MCP URL，并通过去掉末尾 `/mcp` 路径段推导 HTTP API 基地址。MCP URL
@@ -216,6 +222,10 @@ Server 按以下顺序为 WorkBuddy 解析 Scope：
 
 同一工作区后续开启的新 WorkBuddy 会话会复用同一个 Scope。`powercontext-project-context` Skill 的 `--bind-scope` 操作会在
 PowerContext 中持久化 workspace binding。插件只把 workspace 路径哈希用作外部 binding key，不会据此生成 Scope ID。
+
+workspace 指 Git 根目录。没有自己 workspace binding 的 linked Git worktree 会使用其主 checkout 的绑定，
+所以 checkout 的绑定也覆盖它的 linked worktree。要让 worktree 使用单独的 Scope，在 worktree 内执行绑定；
+在那里绑定或清除，只会改动该 worktree 自己的绑定。
 
 ## 连接启用鉴权的本地 Server
 
@@ -248,7 +258,8 @@ export POWERCONTEXT_WORKBUDDY_AUTHORIZATION="Bearer $POWERCONTEXT_LOCAL_TOKEN"
 | Server 不可用 | Hook 的恢复和采集正常降级，提示词继续执行且不注入上下文；MCP 工具报告服务不可用 |
 | 鉴权失败 | Hook 正常降级并写出 `authentication_failed` 诊断；MCP 工具不可用 |
 | 空 prepared context | 不注入任何上下文；Hook 写出 `empty` 诊断 |
-| 版本不匹配 | Hook 正常降级并写出 `version_mismatch` 诊断 |
+| 版本不匹配：不带错误码的 HTTP 404 | Hook 正常降级并写出 `version_mismatch` 诊断 |
+| 其他 HTTP 错误，包括 `scope_not_found` 这类带错误码的 404 | Hook 正常降级并写出 `invalid_response` 诊断，带上状态码和 Server 返回的错误码 |
 | 无效或超限响应 | Hook 正常降级并写出 `invalid_response` 诊断；不注入任何内容 |
 | Hook 超时（30 秒） | WorkBuddy 继续执行；hook 进程被外层 hook 超时机制终止 |
 
@@ -257,16 +268,33 @@ export POWERCONTEXT_WORKBUDDY_AUTHORIZATION="Bearer $POWERCONTEXT_LOCAL_TOKEN"
 ## 诊断
 
 正常空结果或召回失败时，Hook 会向 stderr 写一行不含正文的 JSON 诊断。outcome 包括 `empty`、
-`authentication_failed`、`version_mismatch`、`server_unavailable` 和 `invalid_response`；事件不会包含
+`authentication_failed`、`version_mismatch`、`server_unavailable` 和 `invalid_response`。HTTP 错误的事件可能带有
+`http_status`，Server 的错误体给出错误码时还会带上 `error_code`。`version_mismatch` 表示 Server 对 Hook 依赖的路由
+返回了不带错误码的 HTTP 404，即 Server 不提供该路由；请从同一个 ref 安装 package 和插件。带
+`error_code: scope_not_found` 的 `invalid_response` 表示配置的 Scope 不存在，或者没有可解析的绑定。事件不会包含
 query、scope、prepared content、citation、response body 或 authorization value。
 
 每个提示词期间应能看到 hook 的 `Syncing PowerContext` 状态消息。使用 `powercontext doctor` 验证整体
 安装。
 
-## 卸载
+## 移除接入
+
+```bash
+powercontext setup workbuddy --remove
+```
+
+该命令删除 `~/.workbuddy/settings.json` 和 `~/.workbuddy/mcp.json` 中的 PowerContext 条目，
+还会删除 setup 安装的 hook 文件、scope resolver 和 Skill，以及已保存的凭据和 WorkBuddy 连接。
+其他 hook、MCP server 和设置会保留。移除会保留哪些内容见 [CLI](../develop/interfaces.md#cli)。
+
+撤销手动安装：
 
 1. 从 `~/.workbuddy/settings.json` 删除 `UserPromptSubmit` 中的 PowerContext 条目。
 2. 从 `~/.workbuddy/mcp.json` 删除 `powercontext` 条目。
 3. 从 `<WORKBUDDY_HOOKS_DIR>` 删除 hook 文件和 scope resolver。
 4. 删除 `~/.workbuddy/skills/powercontext-project-context`。
 5. 可选：停止 Server 并删除其本地数据目录。
+
+## 自动输入隐私
+
+本宿主的捕获默认值、关闭方式、凭据识别局限及独立只读查询行为见[自动 prompt 隐私策略](index.md#自动-prompt-隐私策略)。识别到凭据的输入会跳过捕获，已接受的 Source 正文和事件身份不被改写。

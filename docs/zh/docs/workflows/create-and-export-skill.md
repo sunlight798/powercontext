@@ -1,6 +1,6 @@
 ---
 title: 创建与导出 Skill
-description: 根据精确证据生成 managed Skill Candidate，批准后将一个 Revision 导出给 Codex。
+description: 根据精确证据生成托管 Skill 候选，审核批准后将指定版本导出给 Codex。
 ---
 
 # 创建与导出 Skill
@@ -54,8 +54,7 @@ powercontext skill generate \
   --reason "根据已批准的操作规程创建 Skill。"
 ```
 
-响应包含 `status: pending` 和 Candidate，或者返回 `status: no_op` 且没有 Candidate。Generation 不会批准、安装、
-导出或执行 proposal。
+响应可为 `pending`、`no_op` 或 `approved`。在 Scope 开启自动审批时，由已批准 Experience 生成的新 Skill 可以直接进入导出步骤。
 
 ## 2. 检查并批准 Candidate
 

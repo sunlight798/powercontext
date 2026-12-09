@@ -58,14 +58,14 @@ async function handleReview(
   signal?: AbortSignal,
 ): Promise<CommandResult> {
   const action = tokens[1]
-  if (!action) return call(runtime, cwd, 'list_artifact_candidates', { status: 'pending' }, signal)
+  if (!action) return call(runtime, cwd, 'list_candidates', { status: 'pending' }, signal)
   if (action === 'approve') {
     const candidateId = tokens[2]
     const version = Number(tokens[3])
     if (!candidateId || !Number.isInteger(version)) {
       return { kind: 'error', text: 'Usage: /pc review approve <candidate_id> <expected_version>' }
     }
-    return call(runtime, cwd, 'approve_artifact_candidate', { candidate_id: candidateId, expected_version: version }, signal)
+    return call(runtime, cwd, 'approve_candidate', { candidate_id: candidateId, expected_version: version }, signal)
   }
   if (action === 'reject') {
     const candidateId = tokens[2]
@@ -74,7 +74,7 @@ async function handleReview(
     if (!candidateId || !Number.isInteger(version) || !reason) {
       return { kind: 'error', text: 'Usage: /pc review reject <candidate_id> <expected_version> <reason>' }
     }
-    return call(runtime, cwd, 'reject_artifact_candidate', {
+    return call(runtime, cwd, 'reject_candidate', {
       candidate_id: candidateId, expected_version: version, reason,
     }, signal)
   }
@@ -102,6 +102,8 @@ export async function handlePcCommand(
   cwd?: string,
   signal?: AbortSignal,
   sessionId?: string,
+  getToolCatalog?: () => unknown,
+  toolScope?: unknown,
 ): Promise<CommandResult> {
   const tokens = rawInput.trim().split(/\s+/).filter(Boolean)
   const command = tokens[0]
@@ -115,8 +117,32 @@ export async function handlePcCommand(
     }
   }
   if (command === 'doctor') {
-    const report = await diagnoseServer(runtime, cwd, signal)
+    let toolCatalog: unknown
+    try {
+      toolCatalog = getToolCatalog?.()
+    } catch {
+      // Doctor reports an unavailable catalog without failing HTTP checks.
+    }
+    const report = await diagnoseServer(runtime, cwd, signal, toolCatalog, toolScope)
     return { kind: report.ok ? 'success' : 'error', text: JSON.stringify(report, null, 2) }
+  }
+  if (command === 'route') {
+    if (tokens[1] !== 'remove' || tokens.length > 2) return { kind: 'error', text: 'Usage: /pc route remove' }
+    try {
+      if (!await runtime.removeGatewayRoute?.()) {
+        return {
+          kind: 'error',
+          text: 'This host has no settings service. Remove the powercontext-gateway provider from the profile patch by hand.',
+        }
+      }
+    } catch {
+      return { kind: 'error', text: 'The powercontext-gateway model route could not be removed from the profile.' }
+    }
+    return {
+      kind: 'success',
+      text: 'Removed the powercontext-gateway model route from this profile. While the plugin stays installed with a '
+        + 'gateway address configured, it registers the route again at the next start.',
+    }
   }
   if (command === 'search') {
     const query = tokens.slice(1).join(' ')
@@ -157,9 +183,10 @@ export function registerCommands(
   commands.register({
     name: 'pc',
     description: 'PowerContext status, search, review, and diagnostics',
-    input: { hint: 'doctor | capabilities | search <query> | remember <text> | flush | review | stats | skills scan' },
+    input: { hint: 'doctor | capabilities | search <query> | remember <text> | flush | review | stats | skills scan | route remove' },
     handler: async (invocation) => handlePcCommand(
       invocation.rawInput, runtime, invocation.agent.session.header.cwd, invocation.signal, invocation.agent.session.header.id,
+      () => ctx.get('tools'), invocation.agent,
     ),
   })
 }

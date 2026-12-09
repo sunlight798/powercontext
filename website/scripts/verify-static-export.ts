@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 
-import { access, readdir, readFile } from 'node:fs/promises';
+import { access, readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { contributors } from '../src/lib/contributors';
+import { getHomeContent } from '../src/lib/home-content';
 import { absoluteSiteUrl, basePath, withBasePath } from '../src/lib/urls';
 
 const websiteDirectory = path.resolve('.');
@@ -74,10 +76,50 @@ const exportedDocuments = new Map(
     htmlFiles.map(async (file) => [routeFromOutputFile(file), await readFile(file, 'utf8')] as const),
   ),
 );
+for (const locale of locales) {
+  for (const { login, serial } of contributors) {
+    const route = `/${locale}/contributor/${login}`;
+    const markup = renderedMarkup(exportedDocuments.get(route) ?? '');
+    const imagePath = `/contributor-art/social/${locale}/${serial}.webp`;
+    await access(path.join(outputDirectory, imagePath));
+    if (!markup.includes(`property="og:image" content="${absoluteSiteUrl(imagePath)}"`)) {
+      throw new Error(`Missing localized share image metadata: ${route}`);
+    }
+    if (!markup.includes('id="history"') || !markup.includes(`<h1>${login}</h1>`)) {
+      throw new Error(`Contributor profile missing from static HTML: ${route}`);
+    }
+  }
+}
 const requiredRoutes = ['/', '/en', '/zh', '/en/docs', '/zh/docs', '/api', '/en/modules', '/zh/modules'];
 const missingRequiredRoutes = requiredRoutes.filter((route) => !exportedDocuments.has(route));
 const missingRfcRoutes = [...rfcRoutes].filter((route) => !exportedDocuments.has(route));
 const missingDevelopmentRoutes = [...developmentRoutes].filter((route) => !exportedDocuments.has(route));
+
+// Verify the published markup, not serialized RSC data that may never be visible.
+for (const locale of locales) {
+  const markup = renderedMarkup(exportedDocuments.get(`/${locale}/benchmarks`) ?? '');
+  const positions = ['locomo', 'locomo-plus', 'swe-bench'].map((id) => markup.indexOf(`id="${id}"`));
+  if (positions.some((position) => position < 0) || positions[0] >= positions[1] || positions[1] >= positions[2]) {
+    throw new Error(`LoCoMo Plus must appear between LoCoMo and SWE-bench in ${locale}`);
+  }
+  const plus = markup.slice(positions[1], positions[2]);
+  for (const value of ['40.855%', '60.37%', '65.082%', '49.78%', '68.947%', '69.28%', '+8.925', '+8.577', '+4.198', 'qwen3.7-text-embedding', '1024']) {
+    if (!plus.includes(value)) throw new Error(`LoCoMo Plus is missing ${value} in ${locale}`);
+  }
+  for (const stale of ['55.611%', '61.374%', '9.51', 'v7', 'Top-8']) {
+    if (plus.includes(stale)) throw new Error(`LoCoMo Plus mixes old experiment data ${stale} in ${locale}`);
+  }
+  if (!markup.includes('href="#locomo-plus"')) {
+    throw new Error(`LoCoMo Plus navigation is missing in ${locale}`);
+  }
+  const publicPlus = markup.split('id="locomo-plus-results-panel"')[1]?.split('id="swe-results-panel"')[0];
+  if (!publicPlus || !markup.includes('aria-controls="locomo-plus-results-panel"')) {
+    throw new Error(`LoCoMo Plus public-results tab is missing in ${locale}`);
+  }
+  for (const value of ['T-Mem', '74.81%', 'Mem0', '15.80%', 'Cognitive']) {
+    if (!publicPlus.includes(value)) throw new Error(`LoCoMo Plus public results are missing ${value} in ${locale}`);
+  }
+}
 
 if (missingRequiredRoutes.length > 0 || missingRfcRoutes.length > 0 || missingDevelopmentRoutes.length > 0) {
   const missingRoutes = [...missingRequiredRoutes, ...missingRfcRoutes, ...missingDevelopmentRoutes].sort();
@@ -101,6 +143,17 @@ for (const [route, document] of exportedDocuments) {
       continue;
     }
     const targetRoute = normalizeRoute(targetPath.slice(basePath.length) || '/');
+    if (/\.(?:avif|gif|jpe?g|png|svg|webp|md|txt)$/i.test(targetRoute)) {
+      const assetFile = path.resolve(outputDirectory, `.${targetRoute}`);
+      try {
+        if (!assetFile.startsWith(`${outputDirectory}${path.sep}`) || !(await stat(assetFile)).isFile()) {
+          missingAssets.add(`${route} -> ${targetRoute}`);
+        }
+      } catch {
+        missingAssets.add(`${route} -> ${targetRoute}`);
+      }
+      continue;
+    }
     if (!exportedDocuments.has(targetRoute)) brokenLinks.add(`${route} -> ${targetRoute}`);
   }
 
@@ -146,7 +199,13 @@ const homeAlternates = [
   `<link rel="alternate" hrefLang="x-default" href="${absoluteSiteUrl('/')}"`,
 ];
 
-if (/http-equiv="refresh"/i.test(rootDocument) || !rootDocument.includes('Keep work moving')) {
+// The root serves the English home itself; read its headline from the content, not a copy of it.
+const [englishHeadline] = (await getHomeContent('en')).hero.title;
+const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (character) => `&${{
+  '&': 'amp', '<': 'lt', '>': 'gt', '"': 'quot', "'": '#x27',
+}[character]};`);
+
+if (/http-equiv="refresh"/i.test(rootDocument) || !rootDocument.includes(escapeHtml(englishHeadline))) {
   throw new Error('Static root page does not render the default English site.');
 }
 

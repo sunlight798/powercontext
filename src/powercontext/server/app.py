@@ -22,33 +22,46 @@ import binascii
 import ipaddress
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from datetime import UTC, datetime
-from functools import wraps
+from functools import partial, wraps
 from hashlib import sha256
 from time import perf_counter
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, TypeVar, cast
-from urllib.parse import quote, unquote
+from urllib.parse import quote
+from uuid import uuid4
 
+import rfc8785
 from fastapi import Depends, FastAPI, Header, Path, Query, Request, Response, status
 from fastapi import Path as PathParameter
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
 from opentelemetry.trace import SpanKind
 from pydantic import JsonValue
 from pydantic import ValidationError as PydanticValidationError
 from scalar_fastapi import AgentScalarConfig, get_scalar_api_reference
 from starlette.middleware import Middleware
-from starlette.middleware.base import RequestResponseEndpoint
-from starlette.routing import Match
-from starlette.types import Lifespan, Scope
+from starlette.types import ASGIApp, Lifespan
 from typing_extensions import override
 
-from powercontext._logging import log_safely
-from powercontext.artifacts import ArtifactAddress, ArtifactRef
+from powercontext._logging import current_log_context, error_category, log_context, log_safely
+from powercontext.artifacts import ArtifactAddress, ArtifactLineage, ArtifactRef, StableHandle
+from powercontext.artifacts.search import (
+    ArtifactSearchExecutionContext,
+    ArtifactSearchFamilyNotFound,
+    ArtifactSearchUnavailable,
+    ArtifactSearchUnsupported,
+)
+from powercontext.builtin.artifacts.atomic_memory.errors import (
+    AtomicMemoryError,
+    InvalidAtomicMemoryPreviewError,
+)
+from powercontext.builtin.artifacts.atomic_memory.models import (
+    AtomicMemoryContent,
+)
 from powercontext.builtin.artifacts.experience import Experience
 from powercontext.builtin.artifacts.handoff import (
     HandoffCitation,
@@ -57,14 +70,24 @@ from powercontext.builtin.artifacts.handoff import (
     HandoffScopeMismatchError,
     InvalidHandoffGenerationError,
     InvalidHandoffReferenceError,
+    PrepareHandoffHint,
 )
 from powercontext.builtin.artifacts.memory.errors import (
     CapabilityNotSupportedError,
     InvalidMemoryCandidateError,
-    InvalidMemoryCitationError,
     InvalidMemoryEvidenceError,
+    MemoryCapacityExceededError,
     MemoryEntryInactiveError,
     MemoryEntryNotFoundError,
+    MemoryWriteRejectedError,
+)
+from powercontext.builtin.artifacts.merge_models import (
+    ArtifactMergeConflictError,
+    ArtifactMergePreviewExpiredError,
+    ArtifactMergeRead,
+    ArtifactMergeRelationError,
+    InvalidArtifactMergePreviewError,
+    InvalidArtifactMergeStateError,
 )
 from powercontext.builtin.artifacts.prompt import GeneratePromptDemonstrations, PromptError
 from powercontext.builtin.artifacts.skill import (
@@ -117,6 +140,70 @@ from powercontext.builtin.artifacts.topic_memory import (
     TopicMemoryCurrentItem,
     TopicMemorySearchResult,
 )
+from powercontext.builtin.artifacts.topic_memory.processing import (
+    TopicMemoryBlockConflictError,
+    TopicMemoryBlockNotFoundError,
+)
+from powercontext.builtin.artifacts.topic_memory.processing import (
+    TopicMemoryProcessingStatus as RuntimeTopicMemoryProcessingStatus,
+)
+from powercontext.builtin.artifacts.topic_memory.processing import (
+    TopicMemoryRetryResult as RuntimeTopicMemoryRetryResult,
+)
+from powercontext.builtin.artifacts.topic_memory.processing import TopicMemoryWorkBlock as RuntimeTopicMemoryWorkBlock
+from powercontext.builtin.authz import (
+    AccessAction,
+    AccessAuditContext,
+    AccessAuditEvent,
+    AccessBinding,
+    AccessBindingNotFoundError,
+    AccessBindingState,
+    AccessConflictError,
+    AccessControlError,
+    AccessControlService,
+    AccessDecision,
+    AccessDeniedError,
+    AccessIdentityRequiredError,
+    AccessInvalidRequestError,
+    AccessResourceType,
+    AccessRole,
+    AccessSubjectRef,
+    AccessUnavailableError,
+    AuditSearchRequest,
+    AuthorizedResourceFilter,
+    BindingSearchRequest,
+    CreateBinding,
+    GroupRef,
+    MemoryEntrySelector,
+    PrincipalRef,
+    ReplaceBinding,
+    ResourceRef,
+    access_control_for_mode,
+    bounded_idempotency_key,
+)
+from powercontext.builtin.authz.dream import principal_identity
+from powercontext.builtin.authz.models import (
+    ROLE_ACTIONS,
+    ROLE_CARDINALITIES,
+    ROLE_RESOURCE_TYPES,
+    ROLE_SUBJECT_TYPES,
+    HandoffReceiptIdentity,
+)
+from powercontext.builtin.authz.owner_recovery import (
+    flush_owner_writes,
+    owner_recovery_available,
+    owner_recovery_session,
+    owner_write_access,
+)
+from powercontext.builtin.authz.profiles import (
+    ARTIFACT_FAMILY_PROFILES,
+    artifact_family_profile,
+)
+from powercontext.builtin.authz.service import _require_allowed
+from powercontext.builtin.catalog_changes.models import CatalogChangeCandidate as RuntimeTagCandidate
+from powercontext.builtin.code.application import CodeApplication
+from powercontext.builtin.code.errors import CodeError
+from powercontext.builtin.code.models import CodeQueryRequest as RuntimeCodeQueryRequest
 from powercontext.builtin.dream.application import DreamApplication
 from powercontext.builtin.dream.models import CreateDreamRunRequest as RuntimeCreateDreamRunRequest
 from powercontext.builtin.dream.models import DreamError
@@ -129,19 +216,29 @@ from powercontext.builtin.handoff_report import (
     HandoffReportInconsistentError,
     HandoffReportTooLargeError,
 )
-from powercontext.builtin.inference.errors import InferenceTimeoutError, InferenceUnavailableError
+from powercontext.builtin.inference.errors import (
+    InferenceBudgetExceededError,
+    InferencePrivacyError,
+    InferenceTimeoutError,
+    InferenceUnavailableError,
+    InvalidInferenceOutputError,
+)
 from powercontext.builtin.persistence.agent_skill_targets import RemoteAgentSkillTarget
 from powercontext.builtin.persistence.artifact_governance import (
     ArtifactGovernance,
     ArtifactLifecycleState,
     InvalidArtifactLifecycleError,
 )
+from powercontext.builtin.persistence.atomic_memory_identity import legacy_entry_artifact_id
+from powercontext.builtin.persistence.atomic_memory_index import AtomicMemoryIndexError
 from powercontext.builtin.persistence.errors import (
     PersistenceError,
     RepositoryNotFoundError,
     StoredPayloadConflictError,
 )
 from powercontext.builtin.persistence.skill_publications import SkillPublication
+from powercontext.builtin.persistence.source_collection import SourceCollectionError
+from powercontext.builtin.processing_status import ProcessingStatusApplication
 from powercontext.builtin.publication import (
     ArtifactPublicationApplication,
     ArtifactPublicationConflictError,
@@ -152,14 +249,15 @@ from powercontext.builtin.publication import (
 )
 from powercontext.builtin.records import (
     ArtifactAlreadyExistsError,
+    ArtifactRevisionActor,
     ArtifactRevisionPreconditionError,
     BaseAccessError,
+    BaseOperationNotSupportedError,
     BaseValueConflictError,
     BaseValueNotFoundError,
     CursorExpiredError,
     InvalidBaseAccessRequestError,
     InvalidCursorError,
-    LogicalArtifactRecord,
 )
 from powercontext.builtin.records import (
     ArtifactCollectionItem as RuntimeArtifactCollectionItem,
@@ -180,12 +278,14 @@ from powercontext.builtin.records import (
     ArtifactWrite as RuntimeArtifactWrite,
 )
 from powercontext.builtin.records import (
+    LogicalArtifactRecord as RuntimeLogicalArtifactRecord,
+)
+from powercontext.builtin.records import (
     SourceRecord as RuntimeSourceRecord,
 )
 from powercontext.builtin.records import (
     SourceRecordPage as RuntimeSourceRecordPage,
 )
-from powercontext.builtin.review import ArtifactCandidate as RuntimeArtifactCandidate
 from powercontext.builtin.review import (
     ArtifactTargetConflictError,
     CandidateConflictError,
@@ -197,6 +297,7 @@ from powercontext.builtin.review.generation import (
     GeneratedCandidateResult as RuntimeGeneratedCandidateResult,
 )
 from powercontext.builtin.review.generation import GenerationCapabilityUnavailableError
+from powercontext.builtin.review.models import Candidate as RuntimeCandidate
 from powercontext.builtin.runtime import (
     ActivateHandoff,
     CaptureSource,
@@ -208,12 +309,6 @@ from powercontext.builtin.runtime import (
     HandoffDraft,
     HandoffResolution,
     InvalidRuntimeRequestError,
-    MemoryChangesPage,
-    MemoryEntriesPage,
-    MemoryEntryRecord,
-    MemoryFlushResult,
-    MemoryMutationResult,
-    MemorySearchPage,
     PreparedHandoff,
     PrepareHandoff,
     ReviewedCandidate,
@@ -224,7 +319,13 @@ from powercontext.builtin.runtime import (
     TopicMemoryProcessingUnavailableError,
 )
 from powercontext.builtin.runtime import (
-    ApproveArtifactCandidateRequest as RuntimeApproveArtifactCandidateRequest,
+    ApproveCandidateRequest as RuntimeApproveCandidateRequest,
+)
+from powercontext.builtin.runtime import BootstrapContext as RuntimeBootstrapContext
+from powercontext.builtin.runtime import BootstrapContextRequest as RuntimeBootstrapContextRequest
+from powercontext.builtin.runtime import BootstrapDeliveryReceipt as RuntimeBootstrapDeliveryReceipt
+from powercontext.builtin.runtime import (
+    CaptureWorkingNote as RuntimeCaptureWorkingNote,
 )
 from powercontext.builtin.runtime import (
     CommitConnectorCheckpoint as RuntimeCommitConnectorCheckpoint,
@@ -239,13 +340,10 @@ from powercontext.builtin.runtime import (
     GenerateSkillRequest as RuntimeGenerateSkillRequest,
 )
 from powercontext.builtin.runtime import (
-    GetArtifactCandidateRequest as RuntimeGetArtifactCandidateRequest,
+    GetCandidateRequest as RuntimeGetCandidateRequest,
 )
 from powercontext.builtin.runtime import (
     GetExperienceRequest as RuntimeGetExperienceRequest,
-)
-from powercontext.builtin.runtime import (
-    GetMemoryEntryRequest as RuntimeGetMemoryEntryRequest,
 )
 from powercontext.builtin.runtime import GetSkillRequest as RuntimeGetSkillRequest
 from powercontext.builtin.runtime import GetTopicMemoryRequest as RuntimeGetTopicMemoryRequest
@@ -253,11 +351,14 @@ from powercontext.builtin.runtime import (
     ImportExternalSkillRequest as RuntimeImportExternalSkillRequest,
 )
 from powercontext.builtin.runtime import (
-    ListArtifactCandidatesRequest as RuntimeListArtifactCandidatesRequest,
+    ListCandidatesRequest as RuntimeListCandidatesRequest,
 )
 from powercontext.builtin.runtime import ListExternalSkillsRequest as RuntimeListExternalSkillsRequest
 from powercontext.builtin.runtime import (
     PrepareContextRequest as RuntimePrepareContextRequest,
+)
+from powercontext.builtin.runtime import (
+    PrepareContextResult as RuntimePrepareContextResult,
 )
 from powercontext.builtin.runtime import (
     PreparedContext as RuntimePreparedContext,
@@ -266,24 +367,13 @@ from powercontext.builtin.runtime import (
     ProposeExperienceRequest as RuntimeProposeExperienceRequest,
 )
 from powercontext.builtin.runtime import ProposeSkillRequest as RuntimeProposeSkillRequest
+from powercontext.builtin.runtime import RecordBootstrapDeliveryRequest as RuntimeRecordBootstrapDeliveryRequest
 from powercontext.builtin.runtime import (
-    RejectArtifactCandidateRequest as RuntimeRejectArtifactCandidateRequest,
-)
-from powercontext.builtin.runtime import (
-    RememberMemoryRequest as RuntimeRememberMemoryRequest,
+    RejectCandidateRequest as RuntimeRejectCandidateRequest,
 )
 from powercontext.builtin.runtime import ResolveExternalSkillRequest as RuntimeResolveExternalSkillRequest
 from powercontext.builtin.runtime import (
-    RetireMemoryEntryRequest as RuntimeRetireMemoryEntryRequest,
-)
-from powercontext.builtin.runtime import (
-    ReviseArtifactCandidateRequest as RuntimeReviseArtifactCandidateRequest,
-)
-from powercontext.builtin.runtime import (
-    ReviseMemoryEntryRequest as RuntimeReviseMemoryEntryRequest,
-)
-from powercontext.builtin.runtime import (
-    SearchMemoryRequest as RuntimeSearchMemoryRequest,
+    ReviseCandidateRequest as RuntimeReviseCandidateRequest,
 )
 from powercontext.builtin.runtime import SearchTopicMemoryRequest as RuntimeSearchTopicMemoryRequest
 from powercontext.builtin.runtime import (
@@ -296,9 +386,22 @@ from powercontext.builtin.runtime import (
     SubmitSourceObservation as RuntimeSubmitSourceObservation,
 )
 from powercontext.builtin.runtime.application import BuiltinRuntime, PromptApplication
+from powercontext.builtin.runtime.context_check import (
+    CHECK_CONTEXT_REQUEST,
+    ContextCheckTooLargeError,
+)
+from powercontext.builtin.runtime.context_check import (
+    CheckContextRequest as RuntimeCheckContextRequest,
+)
+from powercontext.builtin.runtime.context_check import (
+    ContextCheckResult as RuntimeContextCheckResult,
+)
+from powercontext.builtin.runtime.models import BUILTIN_CONTEXT_FAMILIES, ContextPluginHit
+from powercontext.builtin.runtime.skill_search import search_skill_library
 from powercontext.builtin.scope import (
     ScopeApplication,
     ScopeBindingNotFoundError,
+    ScopeBindingTargetMissingError,
     ScopeDraft,
     ScopeIdempotencyConflictError,
     ScopeMutation,
@@ -321,6 +424,7 @@ from powercontext.builtin.scope import (
 from powercontext.builtin.scope import (
     ScopeSelection as DomainScopeSelection,
 )
+from powercontext.builtin.scope.models import PLUGIN_SCOPE_REFERENCE_KIND
 from powercontext.builtin.source_eligibility import SourceNotEligibleError
 from powercontext.builtin.sources import (
     ObservedInvocation,
@@ -333,7 +437,6 @@ from powercontext.builtin.tags import (
 )
 from powercontext.builtin.tags import (
     ArtifactTagTarget,
-    MemoryEntryTagTarget,
     TagPreconditionError,
     TagQuery,
     TagQueryPage,
@@ -362,6 +465,7 @@ from powercontext.errors import (
     InvalidConnectorRunError,
     InvalidSourceDefinitionError,
     InvalidSourceObservationError,
+    InvalidSourceReferenceError,
     PowerContextError,
     RevisionConflictError,
     SourceConflictError,
@@ -387,32 +491,57 @@ from powercontext.http import (
     AccessRolePage,
     AcknowledgeHandoffRequest,
     ActivateHandoffRequest,
-    ApproveArtifactCandidateRequest,
+    ApplyAccessOwnershipRequest,
+    ApproveCandidateRequest,
     ArtifactAccessResource,
-    ArtifactCandidate,
-    ArtifactCandidatePage,
     ArtifactCollectionItem,
     ArtifactCreated,
     ArtifactFamilyAccessCapability,
+    ArtifactGovernanceRecord,
+    ArtifactGovernanceResponse,
+    ArtifactHandleBinding,
     ArtifactPage,
+    ArtifactProcessingStatusResponse,
     ArtifactReadFamily,
+    ArtifactReference,
+    ArtifactRendering,
+    ArtifactRestorationOperation,
+    ArtifactRestorationResult,
     ArtifactRevision,
     ArtifactRevisionPage,
     BaseArtifactFamily,
+    BindArtifactHandleRequest,
+    BootstrapContext,
+    BootstrapContextRequest,
+    BootstrapDeliveryReceipt,
+    Candidate,
+    CandidateHistory,
+    CandidatePage,
     CandidatePermissions,
     Capabilities,
     CaptureContentSourceRequest,
     CaptureContentSourceResponse,
+    CaptureContentSourcesRequest,
+    CaptureContentSourcesResponse,
+    CaptureWorkingNoteRequest,
+    CheckContextRequest,
     ClearScopeBindingRequest,
     ClearScopeBindingResponse,
+    CodeQueryRequest,
+    CodeQueryResponse,
     CommitConnectorCheckpointRequest,
     CommitHandoffRequest,
     CommittedHandoff,
+    ConnectionAuthentication,
+    ConnectionIdentity,
     ConnectorCheckpointState,
+    ContextCheckResult,
     ContinueHandoffRequest,
     CreateAccessBindingRequest,
     CreateArtifactRequest,
+    CreateBuiltinArtifactRequest,
     CreateDreamRunRequest,
+    CreatePluginArtifactRequest,
     CreatePromptArtifactRequest,
     CreateRemoteSkillTargetRequest,
     CreateScopeRequest,
@@ -435,15 +564,18 @@ from powercontext.http import (
     FlushProfileResponse,
     FlushTopicMemoryRequest,
     FlushTopicMemoryResponse,
+    ForgetArtifactRequest,
     GeneratedCandidateResponse,
     GenerateExperienceRequest,
     GeneratePromptDemonstrationsRequest,
     GenerateSkillRequest,
-    GetArtifactCandidateRequest,
+    GetCandidateRequest,
     GetConnectorCheckpointRequest,
     GetExperienceRequest,
     GetHandoffReportRequest,
+    GetMemoryCapacityRequest,
     GetMemoryEntryRequest,
+    GetMemoryEntryResponse,
     GetSkillPackageRequest,
     GetSkillRequest,
     GetStatsRequest,
@@ -458,9 +590,9 @@ from powercontext.http import (
     ListAccessBindingsRequest,
     ListAccessResourcesRequest,
     ListAccessRolesRequest,
-    ListArtifactCandidatesRequest,
     ListArtifactRevisionsRequest,
     ListArtifactsRequest,
+    ListCandidatesRequest,
     ListDreamRunsRequest,
     ListExternalSkillsRequest,
     ListExternalSkillsResponse,
@@ -470,16 +602,25 @@ from powercontext.http import (
     ListMemoryChangesResponse,
     ListMemoryEntriesRequest,
     ListMemoryEntriesResponse,
+    ListPluginScopesRequest,
     ListRemoteSkillTargetsRequest,
     ListRemoteSkillTargetsResponse,
     ListScopesRequest,
     ListSourcesRequest,
-    MemoryEntry,
+    MemoryCapacity,
     MemoryEntryAccessSelector,
     MemoryMutationResponse,
+    MergeArtifactsRequest,
+    PlanAccessOwnershipRequest,
+    PluginOpenApiDocument,
+    PluginPage,
+    PluginScopePage,
+    PluginState,
     PrepareContextRequest,
+    PrepareContextResult,
     PreparedContext,
     PreparedWorkHandoff,
+    PrepareHandoffHintRequest,
     PrepareHandoffRequest,
     ProfilePolicyResponse,
     PromptConfiguration,
@@ -495,11 +636,12 @@ from powercontext.http import (
     ReadinessStatus,
     ReconcileRemoteSkillsRequest,
     ReconcileRemoteSkillsResponse,
+    RecordBootstrapDeliveryRequest,
     RecordRemoteSkillReceiptRequest,
     RecordSkillUsageRequest,
     RecordTaskOutcomeRequest,
     RegisterSourceDefinitionRequest,
-    RejectArtifactCandidateRequest,
+    RejectCandidateRequest,
     RememberMemoryRequest,
     RemoteSkillAction,
     RemoteSkillPublication,
@@ -511,11 +653,13 @@ from powercontext.http import (
     RenameRemoteSkillTargetRequest,
     ReplaceAccessBindingRequest,
     ReplaceArtifactRequest,
+    ReplacePluginArtifactRequest,
     ResolveExternalSkillRequest,
     ResolveScopeBindingRequest,
     ResolveScopeSelectionRequest,
+    RestoreArtifactRequest,
     RetireMemoryEntryRequest,
-    ReviseArtifactCandidateRequest,
+    ReviseCandidateRequest,
     ReviseMemoryEntryRequest,
     RevokeAccessBindingRequest,
     RevokeRemoteSkillTargetRequest,
@@ -529,11 +673,14 @@ from powercontext.http import (
     ScopePage,
     ScopeQueryField,
     ScopeSelection,
+    SearchArtifactsRequest,
+    SearchArtifactsResponse,
     SearchMemoryRequest,
     SearchMemoryResponse,
     SearchTopicMemoryRequest,
     SearchTopicMemoryResponse,
     ServerAccessResource,
+    ServerInfo,
     SetDefaultScopeRequest,
     SetScopeBindingRequest,
     SkillArtifact,
@@ -542,9 +689,21 @@ from powercontext.http import (
     SkillPackageFile,
     SkillPackageManifest,
     SourceDefinitionManifest,
+    SourceLimits,
     SourceObservationReceipt,
     SourcePage,
     SourceRecord,
+    SourceRunnerPage,
+    SourceRunnerRegisterRequest,
+    SourceRunnerRegistration,
+    SourceRunnerSyncRequest,
+    SourceRunnerSyncResult,
+    SourceRunnerUpdateRequest,
+    SourceTarget,
+    SourceTargetCreateRequest,
+    SourceTargetPage,
+    SourceTargetTransferRequest,
+    SourceTargetUpdateRequest,
     SourceType,
     SubmitSourceObservationRequest,
     TopicMemoryArtifact,
@@ -590,6 +749,9 @@ from powercontext.http import (
     AccessSubject as TransportAccessSubject,
 )
 from powercontext.http import (
+    ArtifactLifecycleState as TransportArtifactLifecycleState,
+)
+from powercontext.http import (
     ArtifactPublication as TransportArtifactPublication,
 )
 from powercontext.http import (
@@ -615,16 +777,30 @@ from powercontext.http._generated.models import (
     AccessControlMode as TransportAccessControlMode,
 )
 from powercontext.http._generated.models import (
-    ArtifactFamily as TransportArtifactFamily,
-)
-from powercontext.http._generated.models import (
+    AccessOwnershipApplyResult,
+    AccessOwnershipPlan,
+    AccessOwnershipScopePlan,
     ArtifactTagPage,
     ArtifactTagSet,
+    BackgroundPermissionGap,
+    GetTopicMemoryProcessingBlockRequest,
+    OwnershipGapItem,
     QueryArtifactTagsRequest,
     ReplaceArtifactTagsRequest,
-    TaggableArtifactFamily,
+    RetryTopicMemoryProcessingRequest,
+    RetryTopicMemoryProcessingResponse,
     TagMatch,
+    TagTargetType,
+    TopicMemoryProcessingBlock,
+    TopicMemoryProcessingStatus,
+    TopicMemoryProcessingStatusRequest,
 )
+from powercontext.http._generated.models import Allowed as TransportOwnershipAllowed
+from powercontext.http._generated.models import (
+    ArtifactFamily as TransportArtifactFamily,
+)
+from powercontext.http._generated.models import OwnershipGapKind as TransportOwnershipGapKind
+from powercontext.http._generated.models import ScopeId1 as TransportScopeId
 from powercontext.http._generated.models import (
     ShareUnit as TransportShareUnit,
 )
@@ -635,9 +811,14 @@ from powercontext.http._generated.operations import (
     API_DESCRIPTION,
     API_TITLE,
     API_VERSION,
-    APPROVE_ARTIFACT_CANDIDATE,
+    APPLY_ACCESS_OWNERSHIP,
+    APPROVE_CANDIDATE,
+    BIND_ARTIFACT_HANDLE,
     CAPTURE_CONTENT_SOURCE,
+    CAPTURE_CONTENT_SOURCES,
+    CAPTURE_WORKING_NOTE,
     CHECK_ACCESS,
+    CHECK_CONTEXT,
     CLEAR_SCOPE_BINDING,
     COMMIT_CONNECTOR_CHECKPOINT,
     COMMIT_HANDOFF,
@@ -650,6 +831,7 @@ from powercontext.http._generated.operations import (
     CREATE_SOURCE,
     CREATE_SUBJECT_SOURCE,
     CREATE_WORK_CONTRACT,
+    DELETE_SOURCE_RUNNER,
     DOWNLOAD_REMOTE_SKILL_PACKAGE,
     DOWNLOAD_SKILL_PACKAGE,
     ENROLL_REMOTE_SKILL_TARGET,
@@ -657,52 +839,77 @@ from powercontext.http._generated.operations import (
     FLUSH_MEMORY,
     FLUSH_PROFILE,
     FLUSH_TOPIC_MEMORY,
+    FORGET_ARTIFACT,
     GENERATE_EXPERIENCE,
     GENERATE_PROMPT_DEMONSTRATIONS,
     GENERATE_SKILL,
     GET_ACCESS_PRINCIPAL,
     GET_ARTIFACT,
-    GET_ARTIFACT_CANDIDATE,
+    GET_ARTIFACT_GOVERNANCE,
+    GET_ARTIFACT_PROCESSING_STATUS,
+    GET_ARTIFACT_RENDERING,
     GET_ARTIFACT_REVISION,
     GET_ARTIFACT_TAGS,
+    GET_CANDIDATE,
+    GET_CANDIDATE_HISTORY,
     GET_CAPABILITIES,
+    GET_CONNECTION_IDENTITY,
     GET_CONNECTOR_CHECKPOINT,
     GET_DEFAULT_SCOPE,
     GET_DREAM_RUN,
     GET_EXPERIENCE,
     GET_HANDOFF_REPORT,
     GET_LIVENESS,
+    GET_MEMORY_CAPACITY,
     GET_MEMORY_ENTRY,
     GET_MEMORY_ENTRY_TAGS,
+    GET_PLUGIN,
+    GET_PLUGIN_OPENAPI,
     GET_PROFILE_POLICY,
     GET_PROMPT_CONFIGURATION,
     GET_READINESS,
     GET_SCOPE,
+    GET_SERVER_INFO,
     GET_SKILL,
     GET_SKILL_PACKAGE_MANIFEST,
     GET_SOURCE,
+    GET_SOURCE_LIMITS,
     GET_STATS,
     GET_TOPIC_MEMORY,
+    GET_TOPIC_MEMORY_PROCESSING_BLOCK,
+    GET_TOPIC_MEMORY_PROCESSING_STATUS,
     HANDOFF_CURRENT_WORK,
     IMPORT_EXTERNAL_SKILL,
     LIST_ACCESS_AUDIT,
     LIST_ACCESS_BINDINGS,
     LIST_ACCESS_RESOURCES,
     LIST_ACCESS_ROLES,
-    LIST_ARTIFACT_CANDIDATES,
     LIST_ARTIFACT_REVISIONS,
     LIST_ARTIFACTS,
+    LIST_CANDIDATES,
     LIST_DREAM_RUNS,
     LIST_EXTERNAL_SKILLS,
     LIST_MANAGED_SKILLS,
     LIST_MEMORY_CHANGES,
     LIST_MEMORY_ENTRIES,
+    LIST_PLUGIN_SCOPES,
+    LIST_PLUGINS,
     LIST_REMOTE_SKILL_TARGETS,
     LIST_SCOPES,
     LIST_SOURCES,
+    MERGE_ARTIFACTS,
     OPENAPI_VERSION,
+    PC_SOURCE_ADD,
+    PC_SOURCE_RUNNERS,
+    PC_SOURCE_STATUS,
+    PC_SOURCE_TARGET_DELETE,
+    PC_SOURCE_TARGET_SET_ENABLED,
+    PC_SOURCE_TARGET_TRANSFER,
+    PLAN_ACCESS_OWNERSHIP,
+    PREPARE_BOOTSTRAP_CONTEXT,
     PREPARE_CONTEXT,
     PREPARE_HANDOFF,
+    PREPARE_HANDOFF_HINT,
     PROPOSE_EXPERIENCE,
     PROPOSE_SKILL,
     PROPOSE_SKILL_PACKAGE,
@@ -710,97 +917,96 @@ from powercontext.http._generated.operations import (
     PUBLISH_REMOTE_SKILL,
     PUT_PROFILE_POLICY,
     QUERY_ARTIFACT_TAGS,
+    QUERY_CODE,
     RECONCILE_REMOTE_SKILLS,
+    RECORD_BOOTSTRAP_DELIVERY,
     RECORD_REMOTE_SKILL_RECEIPT,
     RECORD_SKILL_USAGE,
     RECORD_TASK_OUTCOME,
     REGISTER_SOURCE_DEFINITION,
-    REJECT_ARTIFACT_CANDIDATE,
+    REGISTER_SOURCE_RUNNER,
+    REJECT_CANDIDATE,
     REMEMBER_MEMORY,
     RENAME_REMOTE_SKILL_TARGET,
     REPLACE_ACCESS_BINDING,
     REPLACE_ARTIFACT,
     REPLACE_ARTIFACT_TAGS,
     REPLACE_MEMORY_ENTRY_TAGS,
+    RESOLVE_ARTIFACT_HANDLE,
     RESOLVE_EXTERNAL_SKILL,
     RESOLVE_SCOPE_BINDING,
     RESOLVE_SCOPE_SELECTION,
+    RESTORE_ARTIFACT,
     RETIRE_MEMORY_ENTRY,
-    REVISE_ARTIFACT_CANDIDATE,
+    RETRY_TOPIC_MEMORY_PROCESSING,
+    REVISE_CANDIDATE,
     REVISE_MEMORY_ENTRY,
     REVOKE_ACCESS_BINDING,
     REVOKE_REMOTE_SKILL_TARGET,
     SCAN_EXTERNAL_SKILLS,
+    SEARCH_ARTIFACTS,
     SEARCH_MEMORY,
     SEARCH_TOPIC_MEMORY,
     SET_DEFAULT_SCOPE,
     SET_SCOPE_BINDING,
     SUBMIT_SOURCE_OBSERVATION,
+    SYNC_SOURCE_RUNNER,
     UNPUBLISH_REMOTE_SKILL,
     UPDATE_SCOPE,
     UPDATE_SKILL_LIFECYCLE,
+    UPDATE_SOURCE_RUNNER,
     AccessRequirement,
     Operation,
 )
 from powercontext.http._generated.schema import OPENAPI_SCHEMA
+from powercontext.limits import (
+    MAX_QUERY_TAG_LABELS_CEILING,
+    MAX_SOURCE_CONTENT_CHARS,
+    MAX_SOURCE_CONTENT_CHARS_CEILING,
+    TagLimits,
+)
 from powercontext.server import mapping
+from powercontext.server.artifact_read_observation import observe_artifact_read
+from powercontext.server.atomic_memory import add_atomic_memory_routes
+from powercontext.server.atomic_memory import record_response as atomic_record_response
 from powercontext.server.authentication import AuthenticationProvider
-from powercontext.server.authz import (
-    AccessAction,
-    AccessAuditContext,
-    AccessAuditEvent,
-    AccessBinding,
-    AccessBindingNotFoundError,
-    AccessBindingState,
-    AccessConflictError,
-    AccessControlError,
-    AccessControlService,
-    AccessDecision,
-    AccessDeniedError,
-    AccessIdentityRequiredError,
-    AccessInvalidRequestError,
-    AccessResourceType,
-    AccessRole,
-    AccessSubjectRef,
-    AccessUnavailableError,
-    AuditSearchRequest,
-    AuthorizedResourceFilter,
-    BindingSearchRequest,
-    CreateBinding,
-    GroupRef,
-    MemoryEntrySelector,
-    PrincipalRef,
-    ReplaceBinding,
-    ResourceRef,
-    access_control_for_mode,
-)
-from powercontext.server.authz.models import (
-    ROLE_ACTIONS,
-    ROLE_CARDINALITIES,
-    ROLE_RESOURCE_TYPES,
-    ROLE_SUBJECT_TYPES,
-    HandoffReceiptIdentity,
-)
-from powercontext.server.authz.profiles import ARTIFACT_FAMILY_PROFILES, artifact_family_profile
 from powercontext.server.context import (
-    bind_request_id,
     current_authentication,
     current_principal,
     current_request_id,
     is_internal_bridge,
-    reset_request_id,
 )
-from powercontext.server.dream_access import DreamAccess, principal_identity
+from powercontext.server.dream_access import DreamAccess
+from powercontext.server.dream_compatibility import (
+    LEGACY_DREAM_OPERATIONS,
+    DreamContractMiddleware,
+    require_extended_dream,
+)
+from powercontext.server.metrics import HttpMetricsMiddleware, HttpResponseMetricsMiddleware, http_operations
+from powercontext.server.ownership import (
+    ArtifactOwnershipGap,
+    CandidateOwnershipGap,
+    apply_ownership_migration,
+    plan_ownership_migration,
+)
+from powercontext.server.plugins import PluginManager
+from powercontext.server.processing_status import ProcessingStatusCacheControl, processing_status_response
+from powercontext.server.request_id import REQUEST_ID_HEADER, HttpRequestIdMiddleware
+from powercontext.server.retrieval_observation import observe_retrieval
+from powercontext.server.routing import EncodedPathAPIRoute
 from powercontext.server.tracing import request_id_from_span
 from powercontext.sources import ConnectorBinding as RuntimeConnectorBinding
 from powercontext.sources import SourceDefinitionManifest as RuntimeSourceDefinitionManifest
+from powercontext.sources import SourceRef
 
 if TYPE_CHECKING:
+    from starlette.datastructures import State
+
     from powercontext.server.metrics import ServerMetrics
     from powercontext.server.tracing import ServerTracing
 
 _SCALAR_JS_URL = "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.66.1"
-REQUEST_ID_HEADER = "X-PowerContext-Request-ID"
+_SECURITY_PROVIDER_READINESS_TIMEOUT_SECONDS = 5
 REPORT_SELECTION_DIGEST_HEADER = "X-PowerContext-Selection-Digest"
 REPORT_DIGEST_HEADER = "X-PowerContext-Report-Digest"
 MAX_HANDOFF_REPORT_BYTES = 10 * 1024 * 1024
@@ -816,6 +1022,10 @@ _ScopePathId = Annotated[str, PathParameter(min_length=1, max_length=256, patter
 class _ScopedSourceApplication(Protocol):
     async def capture(self, value: CaptureSource, /) -> SourceReceipt: ...
 
+    async def capture_many(self, values: Sequence[CaptureSource], /) -> tuple[SourceReceipt, ...]: ...
+
+    async def capture_working_note(self, value: RuntimeCaptureWorkingNote, /) -> SourceReceipt: ...
+
 
 class _SourceApplication(Protocol):
     def for_scope(self, scope_id: str, /) -> _ScopedSourceApplication: ...
@@ -829,7 +1039,7 @@ class _ScopedRecordApplication(Protocol):
     async def get_tags(self, target: TagTarget) -> RuntimeArtifactTagSet: ...
 
     async def replace_tags(
-        self, target: TagTarget, tags: tuple[str, ...], *, expected_etag: str
+        self, target: TagTarget, tags: tuple[str, ...], *, expected_etag: str, execution_context=None
     ) -> RuntimeArtifactTagSet: ...
 
     async def query_tags(self, query: TagQuery, *, caller: str = "runtime") -> TagQueryPage: ...
@@ -858,7 +1068,13 @@ class _ScopedRecordApplication(Protocol):
         /,
     ) -> RuntimeArtifactCreated: ...
 
-    async def get_artifact(self, family: str, artifact_id: str, /) -> RuntimeArtifactRecord: ...
+    async def bind_artifact_handle(self, handle: StableHandle, target: ArtifactRef, /) -> ArtifactRef: ...
+
+    async def resolve_artifact_handle(self, handle: StableHandle, /) -> ArtifactRef: ...
+
+    async def get_artifact(
+        self, family: str, artifact_id: str, /, *, execution_context: Any = None
+    ) -> RuntimeArtifactRecord: ...
 
     async def get_artifact_revision(
         self,
@@ -866,9 +1082,12 @@ class _ScopedRecordApplication(Protocol):
         artifact_id: str,
         revision: int,
         /,
+        *,
+        execution_context: Any = None,
     ) -> RuntimeArtifactRecord: ...
 
-    async def logical_artifacts(self) -> tuple[LogicalArtifactRecord, ...]: ...
+    async def logical_artifacts(self) -> tuple[RuntimeLogicalArtifactRecord, ...]: ...
+
     async def query_artifacts(
         self,
         family: str,
@@ -886,6 +1105,9 @@ class _ScopedRecordApplication(Protocol):
         expected_etag: str,
         write: RuntimeArtifactWrite,
         /,
+        *,
+        actor_type: str | None = None,
+        actor_id: str | None = None,
     ) -> RuntimeArtifactRecord: ...
 
 
@@ -910,11 +1132,45 @@ class _ScopedContextApplication(Protocol):
         /,
         *,
         authorize_scopes: Callable[[tuple[str, ...]], Awaitable[None]] | None = None,
-    ) -> RuntimePreparedContext: ...
+        atomic_context=None,
+        binding_identity: str = "local",
+        diagnostic_sink: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> RuntimePrepareContextResult: ...
+
+    async def check(
+        self,
+        request: RuntimeCheckContextRequest,
+        /,
+        *,
+        authorize_scopes: Callable[[tuple[str, ...]], Awaitable[None]] | None = None,
+        atomic_context=None,
+        binding_identity: str = "local",
+        resolve_target: bool = False,
+    ) -> RuntimeContextCheckResult: ...
 
 
 class _ContextApplication(Protocol):
     def for_scope(self, scope_id: str, /) -> _ScopedContextApplication: ...
+
+
+class _ScopedBootstrapApplication(Protocol):
+    async def prepare(
+        self,
+        request: RuntimeBootstrapContextRequest,
+        /,
+        *,
+        authorize_scopes: Callable[[tuple[str, ...]], Awaitable[None]] | None = None,
+    ) -> RuntimeBootstrapContext: ...
+
+    async def record_delivery(
+        self,
+        request: RuntimeRecordBootstrapDeliveryRequest,
+        /,
+    ) -> RuntimeBootstrapDeliveryReceipt: ...
+
+
+class _BootstrapApplication(Protocol):
+    def for_scope(self, scope_id: str, /) -> _ScopedBootstrapApplication: ...
 
 
 class _ScopedExperienceApplication(Protocol):
@@ -988,6 +1244,8 @@ class _SkillApplication(Protocol):
 
 
 class _RemoteSkillApplication(Protocol):
+    async def authenticate_target(self, credential: str, /) -> None: ...
+
     async def list_targets(
         self,
         scope_id: str,
@@ -1084,15 +1342,17 @@ class _ExternalSkillApplication(Protocol):
 
 
 class _ScopedReviewApplication(Protocol):
-    async def list(self, request: RuntimeListArtifactCandidatesRequest, /) -> ReviewedCandidatePage: ...
+    async def history(self, request: RuntimeGetCandidateRequest, /) -> tuple[ReviewedCandidate, ...]: ...
 
-    async def get(self, request: RuntimeGetArtifactCandidateRequest, /) -> ReviewedCandidate: ...
+    async def list(self, request: RuntimeListCandidatesRequest, /) -> ReviewedCandidatePage: ...
 
-    async def approve(self, request: RuntimeApproveArtifactCandidateRequest, /) -> ReviewedCandidate: ...
+    async def get(self, request: RuntimeGetCandidateRequest, /) -> ReviewedCandidate: ...
 
-    async def reject(self, request: RuntimeRejectArtifactCandidateRequest, /) -> ReviewedCandidate: ...
+    async def approve(self, request: RuntimeApproveCandidateRequest, /) -> ReviewedCandidate: ...
 
-    async def revise(self, request: RuntimeReviseArtifactCandidateRequest, /) -> ReviewedCandidate: ...
+    async def reject(self, request: RuntimeRejectCandidateRequest, /) -> ReviewedCandidate: ...
+
+    async def revise(self, request: RuntimeReviseCandidateRequest, /) -> ReviewedCandidate: ...
 
 
 class _ReviewApplication(Protocol):
@@ -1107,6 +1367,8 @@ class _ScopedHandoffApplication(Protocol):
     async def finalize(self, draft: HandoffDraft, /) -> PreparedHandoff: ...
 
     async def commit(self, prepared: PreparedHandoff, /) -> Handoff: ...
+
+    async def hint(self, request: PrepareHandoffHint, /) -> RuntimePreparedContext: ...
 
     async def continue_from(
         self,
@@ -1145,32 +1407,20 @@ class _WorkApplication(Protocol):
     def for_scope(self, scope_id: str, /) -> _ScopedWorkApplication: ...
 
 
-class _ScopedMemoryApplication(Protocol):
-    async def remember(self, request: RuntimeRememberMemoryRequest, /) -> MemoryMutationResult: ...
-
-    async def search(self, request: RuntimeSearchMemoryRequest, /) -> MemorySearchPage: ...
-
-    async def list(
-        self, *, include_inactive: bool = False, tag_filter: RuntimeTagFilter | None = None
-    ) -> MemoryEntriesPage: ...
-
-    async def get(self, request: RuntimeGetMemoryEntryRequest, /) -> MemoryEntryRecord: ...
-
-    async def revise(self, request: RuntimeReviseMemoryEntryRequest, /) -> MemoryMutationResult: ...
-
-    async def retire(self, request: RuntimeRetireMemoryEntryRequest, /) -> MemoryMutationResult: ...
-
-    async def changes(self, *, since_revision: int | None = None) -> MemoryChangesPage: ...
-
-    async def flush(self, /, *, limit: int | None = None) -> MemoryFlushResult: ...
-
-
-class _MemoryApplication(Protocol):
-    def for_scope(self, scope_id: str, /) -> _ScopedMemoryApplication: ...
-
-
 class _ScopedTopicMemoryApplication(Protocol):
-    async def search(self, request: RuntimeSearchTopicMemoryRequest, /) -> TopicMemorySearchResult: ...
+    async def processing_status(self) -> RuntimeTopicMemoryProcessingStatus: ...
+
+    async def get_block(self, block_id: str) -> RuntimeTopicMemoryWorkBlock: ...
+
+    async def retry(self, block_id: str) -> RuntimeTopicMemoryRetryResult: ...
+
+    async def search(
+        self,
+        request: RuntimeSearchTopicMemoryRequest,
+        /,
+        *,
+        execution_context: ArtifactSearchExecutionContext | None = None,
+    ) -> TopicMemorySearchResult: ...
 
     async def get(self, request: RuntimeGetTopicMemoryRequest, /) -> PublishedTopicMemory: ...
 
@@ -1189,7 +1439,9 @@ class _TopicMemoryApplication(Protocol):
 
 
 class _ScopedStatisticsApplication(Protocol):
-    async def overview(self, *, period: RuntimeStatisticsPeriod) -> RuntimeStatistics: ...
+    async def overview(
+        self, *, period: RuntimeStatisticsPeriod, include_processing: bool = False
+    ) -> RuntimeStatistics: ...
 
 
 class _StatisticsApplication(Protocol):
@@ -1200,26 +1452,30 @@ class _StatisticsApplication(Protocol):
         selection: DomainScopeSelection,
         *,
         period: RuntimeStatisticsPeriod,
+        include_processing: bool = False,
     ) -> RuntimeStatistics: ...
 
 
 class ServerApplication(Protocol):
+    atomic_memory: Any
     prompts: PromptApplication
     profiles: Any
     subject_sources: Any
 
+    catalog_changes: Any
     dream: DreamApplication
     scopes: ScopeApplication | None
     publications: ArtifactPublicationApplication | None
     sources: _SourceApplication
     records: _RecordApplication
     ingestion: _RemoteIngestionApplication
+    code: CodeApplication
     context: _ContextApplication
+    bootstrap: _BootstrapApplication
     experience: _ExperienceApplication
     external_skills: _ExternalSkillApplication
     handoff: _HandoffApplication
     work: _WorkApplication
-    memory: _MemoryApplication
     topic_memory: _TopicMemoryApplication
     review: _ReviewApplication
     skill: _SkillApplication
@@ -1236,9 +1492,27 @@ class _PreconditionRequiredError(RuntimeError):
     """Raised when an Artifact mutation omits If-Match."""
 
 
+class _ServerApp(FastAPI):
+    @override
+    def build_middleware_stack(self) -> ASGIApp:
+        stack = super().build_middleware_stack()
+        for middleware in self.user_middleware:
+            if middleware.cls is HttpMetricsMiddleware:
+                # ServerErrorMiddleware sends unhandled-error responses outside user middleware.
+                stack = HttpResponseMetricsMiddleware(
+                    stack,
+                    metrics=middleware.kwargs["metrics"],
+                    operations=http_operations(self.routes),
+                    skip_paths=middleware.kwargs.get("skip_paths", ()),
+                )
+                break
+        return ProcessingStatusCacheControl(stack)
+
+
 def create_app(
     *,
     application: ServerApplication | None = None,
+    infrastructure_only: bool = False,
     capability_provider: CapabilityProvider | None = None,
     readiness_probe: ReadinessProbe | None = None,
     lifespan: Lifespan[FastAPI] | None = None,
@@ -1250,24 +1524,32 @@ def create_app(
     access_mode: Literal["disabled", "enforced"] | None = None,
     authentication_provider: AuthenticationProvider | None = None,
     allow_insecure_remote_http: bool = False,
+    tag_limits: TagLimits | None = None,
 ) -> FastAPI:
     """Build the HTTP adapter around an optional Runtime application binding."""
 
-    app = FastAPI(
+    app = _ServerApp(
         title=API_TITLE,
         version=API_VERSION,
         description=API_DESCRIPTION,
+        openapi_url=None if infrastructure_only else "/openapi.json",
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
         middleware=list(middleware),
     )
     app.openapi_version = OPENAPI_VERSION
+    app.state.plugin_manager = None
+    app.state.plugin_api_max_body_bytes = 32 * 1024 * 1024
+    app.state.source_content_max_chars = MAX_SOURCE_CONTENT_CHARS
+    app.state.tag_limits = tag_limits or TagLimits()
     app.state.application = application
     app.state.capability_provider = capability_provider
     app.state.readiness_probe = readiness_probe
+    app.state.builtin_readiness_probe = None
     app.state.access_control = access_control
     app.state.authentication_provider = authentication_provider
+    app.state.owner_recovery = None
     app.state.access_mode = (
         ("disabled" if access_control is None else access_control.mode) if access_mode is None else access_mode
     )
@@ -1286,19 +1568,10 @@ def create_app(
         search_modes=[],
         context_versions=[],
     )
+    app.state.server_info = None
 
-    @app.middleware("http")
-    async def attach_request_id(request: Request, call_next: RequestResponseEndpoint) -> Response:
-        request_id = request_id_from_span()
-        request.state.request_id = request_id
-        token = bind_request_id(request_id)
-        try:
-            response = await call_next(request)
-            request.state.request_id = getattr(request.state, "request_id", current_request_id() or request_id)
-            response.headers[REQUEST_ID_HEADER] = request.state.request_id
-        finally:
-            reset_request_id(token)
-        return response
+    app.add_middleware(DreamContractMiddleware)
+    app.add_middleware(HttpRequestIdMiddleware, reuse_bound_request_id=True)
 
     @app.exception_handler(RequestValidationError)
     @app.exception_handler(PydanticValidationError)
@@ -1306,7 +1579,13 @@ def create_app(
         request: Request,
         error: RequestValidationError | PydanticValidationError,
     ) -> JSONResponse:
-        errors = _validation_error_details(error)
+        # Discriminator messages and unknown-field locations can contain raw
+        # model data. This boundary returns no caller-controlled validation text.
+        errors = (
+            [{"type": "context_check_invalid", "loc": ["body"], "msg": "Invalid context check request."}]
+            if request.url.path == CHECK_CONTEXT.path
+            else _validation_error_details(error)
+        )
         scoped_resource_syntax_error = request.url.path.startswith("/v1/scopes/") and any(
             isinstance(item, dict)
             and isinstance(item.get("loc"), (list, tuple))
@@ -1326,13 +1605,12 @@ def create_app(
     @app.exception_handler(BaseAccessError)
     @app.exception_handler(PromptError)
     @app.exception_handler(SourceNotEligibleError)
+    @app.exception_handler(PluginCallError)
+    @app.exception_handler(SourceCollectionError)
     @app.exception_handler(PowerContextError)
     @app.exception_handler(PersistenceError)
     async def application_error(request: Request, error: Exception) -> JSONResponse:
-        response_status, code, message, details = _map_error(error)
-        response = _error_response(response_status, code=code, message=message, details=details)
-        _set_error_headers(response, error)
-        return response
+        return _application_error_response(error)
 
     @app.exception_handler(Exception)
     async def unexpected_error(request: Request, error: Exception) -> JSONResponse:
@@ -1346,12 +1624,34 @@ def create_app(
         response.headers[REQUEST_ID_HEADER] = request_id
         return response
 
+    if infrastructure_only:
+        _add_route(app, GET_LIVENESS, get_liveness)
+        return app
+
     _add_route(app, CREATE_DREAM_RUN, create_dream_run)
     _add_route(app, GET_DREAM_RUN, get_dream_run)
+    _add_route(app, GET_ARTIFACT_PROCESSING_STATUS, get_artifact_processing_status)
     _add_route(app, LIST_DREAM_RUNS, list_dream_runs)
     _add_route(app, GET_LIVENESS, get_liveness)
     _add_route(app, GET_READINESS, get_readiness)
+    _add_route(app, GET_SERVER_INFO, get_server_info)
     _add_route(app, GET_CAPABILITIES, get_capabilities)
+    _add_route(app, GET_SOURCE_LIMITS, get_source_limits)
+    _add_route(app, LIST_PLUGINS, list_plugins)
+    _add_route(app, GET_PLUGIN, get_plugin)
+    _add_route(app, GET_PLUGIN_OPENAPI, get_plugin_openapi)
+    # Plugin routes are outside the main contract; core authenticates, the plugin host authorizes.
+    app.router.add_api_route(
+        "/v1/plugins/{name}/api/{path:path}",
+        call_plugin_api,
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        include_in_schema=False,
+    )
+    _add_route(app, LIST_PLUGIN_SCOPES, list_plugin_scopes)
+    _add_route(app, GET_ARTIFACT_GOVERNANCE, get_artifact_governance)
+    _add_route(app, MERGE_ARTIFACTS, merge_artifacts)
+    _add_route(app, FORGET_ARTIFACT, forget_artifact)
+    _add_route(app, RESTORE_ARTIFACT, restore_artifact)
     _add_route(app, LIST_SCOPES, list_scopes)
     _add_route(app, CREATE_SCOPE, create_scope)
     _add_route(app, GET_DEFAULT_SCOPE, get_default_scope)
@@ -1365,6 +1665,7 @@ def create_app(
     _add_route(app, PUBLISH_ARTIFACT, publish_artifact)
     _add_route(app, GET_STATS, get_stats)
     _add_route(app, GET_ACCESS_PRINCIPAL, get_access_principal)
+    _add_route(app, GET_CONNECTION_IDENTITY, get_connection_identity)
     _add_route(app, CHECK_ACCESS, check_access)
     _add_route(app, LIST_ACCESS_RESOURCES, list_access_resources)
     _add_route(app, LIST_ACCESS_ROLES, list_access_roles)
@@ -1373,6 +1674,8 @@ def create_app(
     _add_route(app, REVOKE_ACCESS_BINDING, revoke_access_binding)
     _add_route(app, REPLACE_ACCESS_BINDING, replace_access_binding)
     _add_route(app, LIST_ACCESS_AUDIT, list_access_audit)
+    _add_route(app, PLAN_ACCESS_OWNERSHIP, plan_access_ownership)
+    _add_route(app, APPLY_ACCESS_OWNERSHIP, apply_access_ownership)
     if handoff_report_enabled:
         _add_route(app, GET_HANDOFF_REPORT, get_handoff_report)
     _add_route(app, LIST_SOURCES, list_sources)
@@ -1383,6 +1686,8 @@ def create_app(
     _add_route(app, FLUSH_PROFILE, flush_profile)
     _add_route(app, GET_SOURCE, get_source)
     _add_route(app, CREATE_ARTIFACT, create_artifact)
+    _add_route(app, BIND_ARTIFACT_HANDLE, bind_artifact_handle)
+    _add_route(app, RESOLVE_ARTIFACT_HANDLE, resolve_artifact_handle)
     _add_route(app, GET_MEMORY_ENTRY_TAGS, get_memory_entry_tags)
     _add_route(app, REPLACE_MEMORY_ENTRY_TAGS, replace_memory_entry_tags)
     _add_route(app, GET_ARTIFACT_TAGS, get_artifact_tags)
@@ -1392,21 +1697,50 @@ def create_app(
     _add_route(app, GET_ARTIFACT, get_artifact)
     _add_route(app, LIST_ARTIFACTS, list_artifacts)
     _add_route(app, LIST_ARTIFACT_REVISIONS, list_artifact_revisions)
+    _add_route(app, GET_ARTIFACT_RENDERING, get_artifact_rendering)
     _add_route(app, GENERATE_PROMPT_DEMONSTRATIONS, generate_prompt_demonstrations)
     _add_route(app, GET_PROMPT_CONFIGURATION, get_prompt_configuration)
     _add_route(app, REPLACE_ARTIFACT, replace_artifact)
     _add_route(app, CAPTURE_CONTENT_SOURCE, capture_content_source)
+    _add_route(app, CAPTURE_CONTENT_SOURCES, capture_content_sources)
+    _add_route(app, CAPTURE_WORKING_NOTE, capture_working_note)
+    add_atomic_memory_routes(
+        app,
+        application_dependency=_require_application,
+        add_route=_add_route,
+        execution_context=_atomic_execution_context,
+    )
     _add_route(app, FLUSH_TOPIC_MEMORY, flush_topic_memory)
+    _add_route(app, GET_TOPIC_MEMORY_PROCESSING_STATUS, get_topic_memory_processing_status)
+    _add_route(app, GET_TOPIC_MEMORY_PROCESSING_BLOCK, get_topic_memory_processing_block)
+    _add_route(app, RETRY_TOPIC_MEMORY_PROCESSING, retry_topic_memory_processing)
     _add_route(app, SEARCH_TOPIC_MEMORY, search_topic_memory)
+    _add_route(app, SEARCH_ARTIFACTS, search_artifacts)
     _add_route(app, GET_TOPIC_MEMORY, get_topic_memory)
     _add_route(app, REGISTER_SOURCE_DEFINITION, register_source_definition)
     _add_route(app, GET_CONNECTOR_CHECKPOINT, get_connector_checkpoint)
     _add_route(app, SUBMIT_SOURCE_OBSERVATION, submit_source_observation)
+    _add_route(app, PC_SOURCE_RUNNERS, list_source_runners)
+    _add_route(app, SYNC_SOURCE_RUNNER, sync_source_runner)
+    _add_route(app, DELETE_SOURCE_RUNNER, delete_source_runner)
+    _add_route(app, REGISTER_SOURCE_RUNNER, register_source_runner)
+    _add_route(app, UPDATE_SOURCE_RUNNER, update_source_runner)
+    _add_route(app, PC_SOURCE_TARGET_TRANSFER, transfer_source_target)
+    _add_route(app, PC_SOURCE_ADD, create_source_target)
+    _add_route(app, PC_SOURCE_STATUS, list_source_targets)
+    _add_route(app, PC_SOURCE_TARGET_SET_ENABLED, update_source_target)
+    _add_route(app, PC_SOURCE_TARGET_DELETE, delete_source_target)
     _add_route(app, COMMIT_CONNECTOR_CHECKPOINT, commit_connector_checkpoint)
     _add_route(app, FLUSH_MEMORY, flush_memory)
     _add_route(app, REMEMBER_MEMORY, remember_memory)
     _add_route(app, SEARCH_MEMORY, search_memory)
-    _add_route(app, PREPARE_CONTEXT, prepare_context)
+    _add_route(app, PREPARE_BOOTSTRAP_CONTEXT, prepare_bootstrap_context)
+    _add_route(app, RECORD_BOOTSTRAP_DELIVERY, record_bootstrap_delivery)
+    # Omit the optional Receipt unless it was requested and successfully built; Host validators
+    # still require exactly four fields on the ordinary injection path.
+    _add_route(app, PREPARE_CONTEXT, prepare_context, response_model_exclude_unset=True)
+    _add_route(app, CHECK_CONTEXT, check_context, response_model_exclude_unset=True)
+    _add_route(app, QUERY_CODE, query_code)
     _add_route(app, CREATE_WORK_CONTRACT, create_work_contract)
     _add_route(app, HANDOFF_CURRENT_WORK, handoff_current_work)
     _add_route(app, ACKNOWLEDGE_HANDOFF, acknowledge_handoff)
@@ -1416,7 +1750,10 @@ def create_app(
     _add_route(app, FINALIZE_HANDOFF, finalize_handoff)
     _add_route(app, COMMIT_HANDOFF, commit_handoff)
     _add_route(app, CONTINUE_HANDOFF, continue_handoff)
+    # A hint carries no retrieval, so ``reason`` stays unset and the envelope keeps its four fields.
+    _add_route(app, PREPARE_HANDOFF_HINT, prepare_handoff_hint, response_model_exclude_unset=True)
     _add_route(app, LIST_MEMORY_ENTRIES, list_memory_entries)
+    _add_route(app, GET_MEMORY_CAPACITY, get_memory_capacity)
     _add_route(app, GET_MEMORY_ENTRY, get_memory_entry)
     _add_route(app, REVISE_MEMORY_ENTRY, revise_memory_entry)
     _add_route(app, RETIRE_MEMORY_ENTRY, retire_memory_entry)
@@ -1447,11 +1784,12 @@ def create_app(
     _add_route(app, LIST_EXTERNAL_SKILLS, list_external_skills)
     _add_route(app, RESOLVE_EXTERNAL_SKILL, resolve_external_skill)
     _add_route(app, IMPORT_EXTERNAL_SKILL, import_external_skill)
-    _add_route(app, LIST_ARTIFACT_CANDIDATES, list_artifact_candidates)
-    _add_route(app, GET_ARTIFACT_CANDIDATE, get_artifact_candidate)
-    _add_route(app, APPROVE_ARTIFACT_CANDIDATE, approve_artifact_candidate)
-    _add_route(app, REJECT_ARTIFACT_CANDIDATE, reject_artifact_candidate)
-    _add_route(app, REVISE_ARTIFACT_CANDIDATE, revise_artifact_candidate)
+    _add_route(app, LIST_CANDIDATES, list_candidates)
+    _add_route(app, GET_CANDIDATE, get_candidate)
+    _add_route(app, GET_CANDIDATE_HISTORY, get_candidate_history)
+    _add_route(app, APPROVE_CANDIDATE, approve_candidate)
+    _add_route(app, REJECT_CANDIDATE, reject_candidate)
+    _add_route(app, REVISE_CANDIDATE, revise_candidate)
     app.add_api_route(
         "/docs",
         scalar_api_reference,
@@ -1493,40 +1831,58 @@ async def get_liveness() -> HealthResponse:
 
 
 async def get_readiness(request: Request) -> JSONResponse:
-    readiness_probe: ReadinessProbe | None = request.app.state.readiness_probe
-    readiness = (
-        await readiness_probe() if readiness_probe is not None else _runtime_readiness(request.app.state.application)
+    state = request.app.state
+    probe: ReadinessProbe | None = state.readiness_probe
+    response = await probe() if probe is not None else _runtime_readiness(state.application)
+    # Only the probe composed for this Server has already checked its security providers.
+    if probe is None or probe is not state.builtin_readiness_probe:
+        response = await server_readiness(response, state)
+    response_status = (
+        status.HTTP_503_SERVICE_UNAVAILABLE if response.status is ReadinessStatus.NOT_READY else status.HTTP_200_OK
     )
-    checks = {**readiness.checks, **await _access_readiness_checks(request)}
-    response_status = status.HTTP_200_OK
-    readiness_status = readiness.status
-    if readiness.status is ReadinessStatus.NOT_READY or any(
-        checks[name] == "not_ready" for name in ("authentication_provider", "access_provider")
-    ):
-        readiness_status = ReadinessStatus.NOT_READY
-        response_status = status.HTTP_503_SERVICE_UNAVAILABLE
-    response = ReadinessResponse(status=readiness_status, checks=checks)
     return JSONResponse(content=response.model_dump(mode="json"), status_code=response_status)
 
 
-async def _access_readiness_checks(request: Request) -> dict[str, str]:
-    mode: str = request.app.state.access_mode
-    access: AccessControlService | None = request.app.state.access_control
-    provider = (
-        ("ready" if await access.readiness() else "not_ready")
-        if access is not None
-        else ("not_ready" if mode == "enforced" else "disabled")
+async def server_readiness(runtime: ReadinessResponse, state: State) -> ReadinessResponse:
+    """Include the required Server security providers in this Runtime observation."""
+
+    try:
+        access = await access_readiness_checks(state)
+    except Exception:
+        # The access layer could not be evaluated. Keep the Runtime evidence and withhold traffic.
+        access = {"access_provider": "not_ready"}
+    unavailable = any(access.get(name) == "not_ready" for name in ("authentication_provider", "access_provider"))
+    return ReadinessResponse(
+        status=ReadinessStatus.NOT_READY if unavailable else runtime.status,
+        checks={**runtime.checks, **access},
     )
-    authentication: AuthenticationProvider | None = request.app.state.authentication_provider
+
+
+async def access_readiness_checks(state: Any) -> dict[str, str]:
+    """Access and authentication readiness installed on Server application state."""
+
+    mode: str = state.access_mode
+    access: AccessControlService | None = state.access_control
+    if access is None:
+        provider = "not_ready" if mode == "enforced" else "disabled"
+    else:
+        try:
+            async with asyncio.timeout(_SECURITY_PROVIDER_READINESS_TIMEOUT_SECONDS):
+                provider = "ready" if await access.readiness() else "not_ready"
+        except Exception:
+            provider = "not_ready"
+    authentication: AuthenticationProvider | None = state.authentication_provider
     if mode == "disabled":
         authentication_status = "disabled"
     elif authentication is None:
         authentication_status = "not_ready"
     else:
         try:
-            authentication_status = "ready" if (await authentication.readiness()).ready else "not_ready"
+            async with asyncio.timeout(_SECURITY_PROVIDER_READINESS_TIMEOUT_SECONDS):
+                authentication_status = "ready" if (await authentication.readiness()).ready else "not_ready"
         except Exception:
             authentication_status = "not_ready"
+    # This process learns families at startup, on access, or through capabilities discovery.
     family_capabilities = ",".join(
         f"{profile.family}:{'enabled' if profile.enabled else 'disabled'}"
         for profile in sorted(ARTIFACT_FAMILY_PROFILES.values(), key=lambda item: item.family)
@@ -1540,11 +1896,277 @@ async def _access_readiness_checks(request: Request) -> dict[str, str]:
     }
 
 
+def _require_plugin_manager(request: Request) -> PluginManager:
+    manager = request.app.state.plugin_manager
+    if manager is None:
+        raise _RuntimeNotReadyError
+    return manager
+
+
+async def list_plugins(http_request: Request) -> PluginPage:
+    return _require_plugin_manager(http_request).page()
+
+
+async def get_plugin(
+    name: Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9-]*$")], http_request: Request
+) -> PluginState:
+    return _require_plugin_manager(http_request).get(name)
+
+
+async def get_plugin_openapi(
+    name: Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9-]*$")], http_request: Request
+) -> PluginOpenApiDocument:
+    return PluginOpenApiDocument.model_validate(_require_plugin_manager(http_request).openapi(name))
+
+
+def _list_plugin_scopes_query(
+    http_request: Request,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    cursor: Annotated[str | None, Query(min_length=1, max_length=256)] = None,
+) -> ListPluginScopesRequest:
+    _require_strict_query(http_request, {"limit", "cursor"})
+    return ListPluginScopesRequest(limit=limit, cursor=cursor)
+
+
+async def list_plugin_scopes(
+    name: Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9-]*$")],
+    request: Annotated[ListPluginScopesRequest, Depends(_list_plugin_scopes_query)],
+    http_request: Request,
+) -> PluginScopePage:
+    return await _require_plugin_manager(http_request).scopes(name, cursor=request.cursor, limit=request.limit or 50)
+
+
+def _merge_registry(http_request: Request, family: str) -> Any:
+    merge = getattr(_require_application(http_request), "artifact_merge", None)
+    if merge is None:
+        raise BaseOperationNotSupportedError("artifact_family", family, "registered Artifact merge adapter")
+    return merge
+
+
+def _merge_scope(http_request: Request, scope_id: str, family: str) -> Any:
+    return _merge_registry(http_request, family).for_scope(scope_id, family)
+
+
+def _artifact_execution_context(http_request: Request, operation: str) -> ArtifactSearchExecutionContext | None:
+    access = access_control_for_mode(http_request.app.state.access_control, mode=http_request.app.state.access_mode)
+    if access is None:
+        return None
+    return ArtifactSearchExecutionContext(
+        principal=_require_principal(), access=access, audit=_access_audit_context(operation)
+    )
+
+
+def _merge_content(http_request: Request, family: str, content: dict[str, Any]) -> Any:
+    from powercontext.builtin.plugins.families import PluginArtifactContent
+
+    manager = http_request.app.state.plugin_manager
+    manifest = None if manager is None else manager.plugin_for_family(family)
+    if manifest is not None:
+        return PluginArtifactContent(content=content)
+    content_type = _merge_registry(http_request, family).content_type(family)
+    try:
+        return content_type.model_validate(content)
+    except PydanticValidationError as error:
+        raise InvalidBaseAccessRequestError("content", "does not match the Family's content shape") from error
+
+
+def _artifact_reference(ref: Any) -> ArtifactReference:
+    return ArtifactReference(family=ref.family, artifact_id=ref.artifact_id, revision=ref.revision)
+
+
+def _governance_record(record: Any) -> ArtifactGovernanceRecord:
+    return ArtifactGovernanceRecord(
+        artifact=_artifact_reference(record.ref),
+        lifecycle_state=TransportArtifactLifecycleState(record.state.lifecycle_state.value),
+        state_version=record.state.governance_generation,
+        merged_into_id=record.state.merged_into_id,
+    )
+
+
+def _governance_response(result: Any) -> ArtifactGovernanceResponse:
+    return ArtifactGovernanceResponse(
+        changed=result.changed, records=[_governance_record(record) for record in result.records]
+    )
+
+
+async def get_artifact_governance(
+    scope_id: _ScopePathId,
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9-]*$")],
+    artifact_id: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[\x21-\x7E]+$")],
+    http_request: Request,
+) -> ArtifactGovernanceRecord:
+    record = await _merge_scope(http_request, scope_id, family).get(
+        artifact_id, context=_artifact_execution_context(http_request, "get_artifact_governance")
+    )
+    return _governance_record(record)
+
+
+async def merge_artifacts(
+    scope_id: _ScopePathId,
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9-]*$")],
+    request: MergeArtifactsRequest,
+    http_request: Request,
+) -> ArtifactGovernanceResponse:
+    found = _plugin_family_host(http_request, family)
+    if found is not None:
+        manifest, host = found
+        result = await _call_plugin_host(
+            http_request,
+            host,
+            "merge_artifacts",
+            scope_id=scope_id,
+            payload={
+                "inputs": [item.model_dump(mode="json") for item in request.inputs],
+                "content": request.content,
+            },
+            timeout=manifest.spec.change_timeout_seconds,
+            operation="merge_artifacts",
+        )
+        inputs = [item.artifact_id for item in request.inputs]
+        merged = result["artifact"]["ref"]["artifact_id"]
+        return await _plugin_governance(http_request, scope_id, family, [merged, *inputs], result)
+    scoped = _merge_scope(http_request, scope_id, family)
+    content = _merge_content(http_request, family, request.content)
+    inputs = tuple(
+        ArtifactMergeRead(
+            ref=ArtifactRef(family=family, artifact_id=item.artifact_id, revision=item.revision),
+            lifecycle_state=ArtifactLifecycleState.ACTIVE,
+            state_version=item.state_version,
+        )
+        for item in request.inputs
+    )
+    references = (
+        *(item.ref for item in inputs),
+        *(ArtifactRef.model_validate(item.model_dump(mode="json")) for item in request.artifact_refs or ()),
+    )
+    lineage = ArtifactLineage(
+        sources=tuple(SourceRef.model_validate(item.model_dump(mode="json")) for item in request.source_refs or ()),
+        artifacts=tuple({(ref.family, ref.artifact_id, ref.revision): ref for ref in references}.values()),
+    )
+    result = await scoped.merge(
+        inputs, content, lineage=lineage, context=_artifact_execution_context(http_request, "merge_artifacts")
+    )
+    return _governance_response(result)
+
+
+async def forget_artifact(
+    scope_id: _ScopePathId,
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9-]*$")],
+    artifact_id: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[\x21-\x7E]+$")],
+    request: ForgetArtifactRequest,
+    http_request: Request,
+) -> ArtifactGovernanceResponse:
+    found = _plugin_family_host(http_request, family)
+    if found is not None:
+        manifest, host = found
+        result = await _call_plugin_host(
+            http_request,
+            host,
+            "forget_artifact",
+            scope_id=scope_id,
+            payload={
+                "artifact_id": artifact_id,
+                "expected_revision": request.revision,
+                "expected_state_version": request.state_version,
+            },
+            timeout=manifest.spec.change_timeout_seconds,
+            operation="forget_artifact",
+        )
+        return await _plugin_governance(http_request, scope_id, family, [artifact_id], result)
+    result = await _merge_scope(http_request, scope_id, family).forget(
+        artifact_id,
+        expected_revision=request.revision,
+        expected_state_version=request.state_version,
+        context=_artifact_execution_context(http_request, "forget_artifact"),
+    )
+    return _governance_response(result)
+
+
+async def restore_artifact(
+    scope_id: _ScopePathId,
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9-]*$")],
+    artifact_id: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[\x21-\x7E]+$")],
+    request: RestoreArtifactRequest,
+    http_request: Request,
+) -> ArtifactRestorationResult:
+    found = _plugin_family_host(http_request, family)
+    if found is not None:
+        manifest, host = found
+        result = await _call_plugin_host(
+            http_request,
+            host,
+            "restore_artifact",
+            scope_id=scope_id,
+            payload={
+                "artifact_id": artifact_id,
+                "operation": (request.operation or ArtifactRestorationOperation.RESTORE).value,
+                "revision": request.revision,
+            },
+            timeout=manifest.spec.change_timeout_seconds,
+            operation="restore_artifact",
+        )
+        return ArtifactRestorationResult(
+            changed=True,
+            restored=[_artifact_reference(ArtifactRef.model_validate(item)) for item in result["restored"]],
+            retired=[_artifact_reference(ArtifactRef.model_validate(item)) for item in result["retired"]],
+            undo_merge_results=result["undo_merge_results"],
+        )
+    result = await _merge_scope(http_request, scope_id, family).restore(
+        artifact_id,
+        operation=(request.operation or ArtifactRestorationOperation.RESTORE).value,
+        revision=request.revision,
+        context=_artifact_execution_context(http_request, "restore_artifact"),
+    )
+    return ArtifactRestorationResult(
+        changed=result.changed,
+        restored=[_artifact_reference(ref) for ref in result.restored],
+        retired=[_artifact_reference(ref) for ref in result.retired],
+        undo_merge_results=list(result.undo_merge_results),
+    )
+
+
 async def get_capabilities(request: Request) -> Capabilities:
     capability_provider: CapabilityProvider | None = request.app.state.capability_provider
-    if capability_provider is not None:
-        return capability_provider()
-    return request.app.state.capabilities
+    value = capability_provider() if capability_provider is not None else request.app.state.capabilities
+    # Only the families this Server's plugins provide; the process-wide family registry may hold others.
+    manager: PluginManager | None = request.app.state.plugin_manager
+    added = [] if manager is None else sorted(manager.families() - set(value.artifact_families))
+    if added:
+        value = value.model_copy(update={"artifact_families": [*value.artifact_families, *added]})
+    return value
+
+
+async def get_source_limits(request: Request) -> SourceLimits:
+    """Report the deployment's effective Source capture limit; reads never depend on it."""
+
+    return SourceLimits(
+        source_content_max_chars=request.app.state.source_content_max_chars,
+        source_content_max_chars_ceiling=MAX_SOURCE_CONTENT_CHARS_CEILING,
+    )
+
+
+async def get_server_info(request: Request) -> ServerInfo:
+    info: ServerInfo | None = request.app.state.server_info
+    if info is None:
+        raise _RuntimeNotReadyError
+    return info
+
+
+async def get_connection_identity(request: Request) -> ConnectionIdentity:
+    info = await get_server_info(request)
+    principal = current_principal()
+    if principal is None and (
+        request.app.state.access_mode != "disabled" or request.app.state.authentication_provider is not None
+    ):
+        raise AccessIdentityRequiredError
+    return ConnectionIdentity(
+        server_id=info.server_id,
+        authentication=ConnectionAuthentication.DISABLED
+        if principal is None
+        else ConnectionAuthentication.AUTHENTICATED,
+        access_mode=request.app.state.access_mode,
+        principal=None if principal is None else _access_principal_response(principal),
+    )
 
 
 async def get_access_principal(request: Request) -> AccessMeResponse:
@@ -1577,10 +2199,13 @@ async def get_access_principal(request: Request) -> AccessMeResponse:
 
 async def check_access(payload: AccessCheckRequest, request: Request) -> AccessCheckResponse:
     access = _require_access_control(request)
-    requirements = tuple(
-        (AccessAction(requirement.action.value), _access_resource(requirement.resource))
+    requirements = tuple([
+        (
+            AccessAction(requirement.action.value),
+            _supported_access_resource(_access_resource(requirement.resource)),
+        )
         for requirement in payload.requirements
-    )
+    ])
     decisions = await access.check_batch(
         _require_principal(),
         requirements,
@@ -1638,7 +2263,7 @@ async def _query_authorized_resources(
     application = _require_application(request)
     access = _require_access_control(request)
     scope_ids = await _authorized_scope_ids(request, authorized.parent_constraints)
-    families = (family,) if family is not None else ("handoff", "memory", "experience", "skill", "profile")
+    families = (family,) if family is not None else ("handoff", "atomic-memory", "experience", "skill", "profile")
     for scope_id in scope_ids:
         if resource_type is AccessResourceType.SCOPE:
             resource = ResourceRef.scope(scope_id)
@@ -1679,21 +2304,12 @@ async def _discover_scope_artifact_resources(
             return ()
         return (ResourceRef.artifact(scope_id, family="handoff", artifact_id="handoff"),)
     if family == "memory":
-        entries = await application.memory.for_scope(scope_id).list(include_inactive=True)
-        return tuple(
-            ResourceRef.artifact(
-                scope_id,
-                family="memory",
-                artifact_id=entry.citation.memory_ref.artifact_id,
-                selector=MemoryEntrySelector(entry_id=entry.citation.entry_id),
-            )
-            for entry in entries.entries
-        )
-    if family in {"experience", "skill", "profile"}:
+        return ()
+    if family in {"atomic-memory", "experience", "skill", "profile"}:
         return await _committed_artifact_resources(
             application,
             scope_id,
-            cast(Literal["experience", "skill", "profile"], family),
+            cast(Literal["atomic-memory", "experience", "skill", "profile"], family),
         )
     raise AccessInvalidRequestError("artifact-family")
 
@@ -1701,7 +2317,7 @@ async def _discover_scope_artifact_resources(
 async def _committed_artifact_resources(
     application: ServerApplication,
     scope_id: str,
-    family: Literal["experience", "skill", "profile"],
+    family: Literal["atomic-memory", "experience", "skill", "profile"],
 ) -> tuple[ResourceRef, ...]:
     resources: list[ResourceRef] = []
     cursor: str | None = None
@@ -1780,10 +2396,11 @@ async def list_access_roles(payload: ListAccessRolesRequest, request: Request) -
 
 async def list_access_bindings(payload: ListAccessBindingsRequest, request: Request) -> AccessBindingPage:
     access = _require_access_control(request)
+    resource = _supported_access_resource(_access_resource(payload.management_resource))
     page = await access.list_bindings(
         _require_principal(),
         BindingSearchRequest(
-            management_resource=_access_resource(payload.management_resource),
+            management_resource=resource,
             subject=None if payload.subject is None else _access_subject(payload.subject),
             role=None if payload.role is None else AccessRole(payload.role.value),
             state=None if payload.state is None else AccessBindingState(payload.state.value),
@@ -1800,11 +2417,12 @@ async def list_access_bindings(payload: ListAccessBindingsRequest, request: Requ
 
 async def create_access_binding(payload: CreateAccessBindingRequest, request: Request) -> TransportAccessBinding:
     access = _require_access_control(request)
+    resource = _supported_access_resource(_access_resource(payload.resource))
     binding = await access.create_binding(
         _require_principal(),
         CreateBinding(
             subject=_access_subject(payload.subject),
-            resource=_access_resource(payload.resource),
+            resource=resource,
             role=AccessRole(payload.role.value),
             idempotency_key=payload.idempotency_key,
             reason=payload.reason,
@@ -1878,6 +2496,112 @@ async def list_access_audit(payload: ListAccessAuditRequest, request: Request) -
     )
 
 
+async def plan_access_ownership(payload: PlanAccessOwnershipRequest, request: Request) -> AccessOwnershipPlan:
+    application = _require_application(request)
+    scope_ids = await _migration_scope_ids(payload.scope_ids, request)
+    access = request.app.state.access_control
+    background = None if payload.background_principal is None else _access_principal(payload.background_principal)
+    if request.app.state.access_mode == "enforced":
+        access = _require_access_control(request)
+        await access.require(
+            _require_principal(),
+            *_binding_administrative_check(None, deployment_id=access.deployment_id),
+            context=_access_audit_context(PLAN_ACCESS_OWNERSHIP.operation_id),
+        )
+    plan = await plan_ownership_migration(
+        application,
+        access,
+        scope_ids,
+        background_principal=background,
+        context=_access_audit_context(PLAN_ACCESS_OWNERSHIP.operation_id),
+    )
+    return AccessOwnershipPlan(
+        mode=TransportAccessControlMode(request.app.state.access_mode),
+        scopes=[
+            AccessOwnershipScopePlan(
+                scope_id=scope.scope_id,
+                artifact_gaps=[_ownership_gap_item(gap) for gap in scope.artifact_gaps],
+                candidate_gaps=[_ownership_gap_item(gap) for gap in scope.candidate_gaps],
+            )
+            for scope in plan.scopes
+        ],
+        background=[
+            BackgroundPermissionGap(
+                scope_id=gap.scope_id,
+                principal_id=gap.principal_id,
+                allowed=TransportOwnershipAllowed.BOOLEAN_FALSE,
+                reason_code=gap.reason_code,
+            )
+            for gap in plan.background
+        ],
+    )
+
+
+async def apply_access_ownership(payload: ApplyAccessOwnershipRequest, request: Request) -> AccessOwnershipApplyResult:
+    application = _require_application(request)
+    if request.app.state.access_mode != "enforced":
+        raise AccessUnavailableError("ownership_migration_unavailable")
+    access = _require_access_control(request)
+    scope_ids = await _migration_scope_ids(payload.scope_ids, request)
+    await access.require(
+        _require_principal(),
+        *_binding_administrative_check(None, deployment_id=access.deployment_id),
+        context=_access_audit_context(APPLY_ACCESS_OWNERSHIP.operation_id),
+    )
+    result = await apply_ownership_migration(
+        application,
+        access,
+        scope_ids,
+        owner=_access_principal(payload.owner),
+        dry_run=payload.dry_run,
+        owner_recovery=request.app.state.owner_recovery,
+        context=_access_audit_context(APPLY_ACCESS_OWNERSHIP.operation_id),
+    )
+    return AccessOwnershipApplyResult(
+        dry_run=payload.dry_run,
+        applied=[_ownership_gap_item(item.gap, item.detail) for item in result.applied],
+        conflicts=[_ownership_gap_item(item.gap, item.detail) for item in result.conflicts],
+    )
+
+
+async def _migration_scope_ids(
+    requested: Sequence[str | TransportScopeId] | None,
+    request: Request,
+) -> list[str]:
+    if requested is None:
+        return [scope.scope_id for scope in await _require_scope_application(request).list()]
+    unique: list[str] = []
+    for value in requested:
+        scope_id = value.root if isinstance(value, TransportScopeId) else str(value)
+        if scope_id not in unique:
+            unique.append(scope_id)
+    return unique
+
+
+def _ownership_gap_item(
+    gap: ArtifactOwnershipGap | CandidateOwnershipGap,
+    conflict_code: str | None = None,
+) -> OwnershipGapItem:
+    if isinstance(gap, ArtifactOwnershipGap):
+        return OwnershipGapItem(
+            kind=TransportOwnershipGapKind.ARTIFACT_OWNER,
+            scope_id=gap.scope_id,
+            family=gap.family,
+            artifact_id=gap.artifact_id,
+            entry_id=gap.entry_id,
+            conflict_code=conflict_code,
+        )
+    return OwnershipGapItem(
+        kind=TransportOwnershipGapKind.CANDIDATE_ATTESTATION,
+        scope_id=gap.scope_id,
+        family=gap.family,
+        candidate_id=gap.candidate_id,
+        version=gap.version,
+        artifact_id=gap.target_artifact_id,
+        conflict_code=conflict_code,
+    )
+
+
 def _list_scopes_query(
     http_request: Request,
     query: Annotated[str | None, Query(max_length=256)] = None,
@@ -1937,8 +2661,12 @@ async def list_scopes(
         )
         or "limit" in http_request.query_params
     )
+    # A plugin's Scopes hold what the plugin manages and are reached through the plugin. Listings leave
+    # them out unless the request asks for that reference kind.
+    hidden = None if request.external_reference_kind == PLUGIN_SCOPE_REFERENCE_KIND else PLUGIN_SCOPE_REFERENCE_KIND
     if not pagination_requested:
-        return ScopePage(items=[_scope_descriptor_response(scope) for scope in await scopes.list()])
+        listed = await scopes.list(exclude_external_reference_kind=hidden)
+        return ScopePage(items=[_scope_descriptor_response(scope) for scope in listed])
 
     principal = current_principal()
     caller = "anonymous" if principal is None else f"{principal.type}:{principal.id}"
@@ -1948,6 +2676,7 @@ async def list_scopes(
             query_field=None if request.query_field is None else request.query_field.value,
             parent_scope_id=request.parent_scope_id,
             external_reference_kind=request.external_reference_kind,
+            exclude_external_reference_kind=hidden,
             binding_integration=request.binding_integration,
             binding_kind=request.binding_kind,
             limit=request.limit,
@@ -1964,6 +2693,7 @@ async def list_scopes(
 async def create_scope(
     request: CreateScopeRequest,
     scopes: Annotated[ScopeApplication, Depends(_require_scope_application)],
+    http_request: Request,
 ) -> ScopeDescriptor:
     created = await scopes.create(
         ScopeDraft(
@@ -1978,6 +2708,11 @@ async def create_scope(
             idempotency_key=request.idempotency_key,
         )
     )
+    access = access_control_for_mode(http_request.app.state.access_control, mode=http_request.app.state.access_mode)
+    if access is not None:
+        await access.bootstrap_static_scope(
+            current_principal(), created.scope_id, context=_access_audit_context(CREATE_SCOPE.operation_id)
+        )
     return _scope_descriptor_response(created)
 
 
@@ -2069,6 +2804,31 @@ async def publish_artifact(
     publications: Annotated[ArtifactPublicationApplication, Depends(_require_publication_application)],
     http_request: Request,
 ) -> TransportArtifactPublication:
+    access = _transactional_owner_access(http_request)
+    principal = _require_principal() if access is not None else None
+    context = _access_audit_context(PUBLISH_ARTIFACT.operation_id)
+    owner_committed = False
+
+    async def on_commit(connection, publication):
+        nonlocal owner_committed
+        if access is None:
+            return
+        if principal is None:
+            raise AccessIdentityRequiredError
+        target = publication.target
+        if target.artifact.family != "topic-memory":
+            await owner_write_access(access, connection).establish_artifact_owner(
+                ResourceRef.artifact(
+                    target.scope_id, family=target.artifact.family, artifact_id=target.artifact.artifact_id
+                ),
+                principal,
+                idempotency_key=bounded_idempotency_key(
+                    f"{target.artifact.family}-owner", target.scope_id, target.artifact.artifact_id
+                ),
+                context=context,
+            )
+            owner_committed = True
+
     result = await publications.publish(
         DomainArtifactPublicationRequest(
             source=ArtifactAddress(
@@ -2077,19 +2837,52 @@ async def publish_artifact(
             ),
             target_scope_id=request.target_scope_id,
             idempotency_key=request.idempotency_key,
-        )
+        ),
+        **({"on_commit": on_commit} if access is not None else {}),
     )
-    if result.target.artifact.family != "topic-memory":
-        await _establish_created_owner(
-            http_request,
-            ResourceRef.artifact(
-                result.target.scope_id,
-                family=result.target.artifact.family,
-                artifact_id=result.target.artifact.artifact_id,
-            ),
-            idempotency_key=f"artifact-publication-owner:{result.target.artifact.artifact_id}",
-            operation=PUBLISH_ARTIFACT.operation_id,
+    await flush_owner_writes()
+    if access is None and result.target.artifact.family != "topic-memory":
+        target = result.target
+        resource = ResourceRef.artifact(
+            target.scope_id,
+            family=target.artifact.family,
+            artifact_id=target.artifact.artifact_id,
         )
+        try:
+            await _establish_created_owner(
+                http_request,
+                resource,
+                idempotency_key=bounded_idempotency_key(
+                    f"{target.artifact.family}-owner", target.scope_id, target.artifact.artifact_id
+                ),
+                operation=PUBLISH_ARTIFACT.operation_id,
+            )
+        except AccessConflictError:
+            # Pre-upgrade publications recorded the same owner under artifact-publication-owner:<id>.
+            legacy_key = f"artifact-publication-owner:{target.artifact.artifact_id}"
+            post_commit_access = access_control_for_mode(
+                http_request.app.state.access_control,
+                mode=http_request.app.state.access_mode,
+            )
+            existing = None if post_commit_access is None else await post_commit_access.artifact_owner(resource)
+            if existing is None or existing.owner != _require_principal() or existing.idempotency_key != legacy_key:
+                raise
+            await _establish_created_owner(
+                http_request,
+                resource,
+                idempotency_key=legacy_key,
+                operation=PUBLISH_ARTIFACT.operation_id,
+            )
+    elif access is not None and not owner_committed and result.target.artifact.family != "topic-memory":
+        target = result.target
+        resource = ResourceRef.artifact(
+            target.scope_id,
+            family=target.artifact.family,
+            artifact_id=target.artifact.artifact_id,
+        )
+        await flush_owner_writes(artifact=resource)
+        if await access.artifact_owner(resource) is None:
+            raise AccessUnavailableError("artifact_owner_pending")
     return TransportArtifactPublication.model_validate(result.model_dump(mode="json"))
 
 
@@ -2100,9 +2893,10 @@ async def get_stats(
     http_request: Request,
 ) -> ScopedStats:
     response.headers["Cache-Control"] = "no-store"
-    await _require_selection_content_ready(http_request, request.selection)
     result = await application.statistics.overview(
-        _domain_scope_selection(request.selection), period=RuntimeStatisticsPeriod(request.period.value)
+        _domain_scope_selection(request.selection),
+        period=RuntimeStatisticsPeriod(request.period.value),
+        **({"include_processing": True} if request.include_processing else {}),
     )
     return mapping.statistics_response(result)
 
@@ -2113,7 +2907,6 @@ async def get_handoff_report(
     report: Annotated[HandoffReportApplication, Depends(_require_handoff_report_application)],
     http_request: Request,
 ) -> HandoffReportResponse | Response:
-    await _require_selection_content_ready(http_request, request.selection)
     result = await report.get_report(_domain_scope_selection(request.selection))
     selection_digest = cast(str, result.selection_digest)
     report_digest = cast(str, result.report_digest)
@@ -2205,13 +2998,43 @@ async def create_source(
     scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
     request: CreateSourceRequest,
     response: Response,
+    http_request: Request,
     application: Annotated[ServerApplication, Depends(_require_application)],
 ) -> SourceRecord:
+    if request.source_type != SourceType.CONTENT:
+        return await _create_plugin_source(scope_id, request, response, http_request, application)
     _reject_reserved_handoff_receipt_content(request.content)
+    _require_source_content_length(http_request, request.content, ("body", "content"))
     result = await application.records.for_scope(scope_id).create_source(
-        request.source_type.value,
+        request.source_type,
         request.content,
     )
+    response.headers["Location"] = _source_location(result)
+    return _source_record_response(result)
+
+
+async def _create_plugin_source(
+    scope_id: str,
+    request: CreateSourceRequest,
+    response: Response,
+    http_request: Request,
+    application: ServerApplication,
+) -> SourceRecord:
+    manager = http_request.app.state.plugin_manager
+    found = None if manager is None else manager.host_for_source_type(request.source_type)
+    if found is None:
+        raise BaseValueNotFoundError("source_type", request.source_type)
+    manifest, host = found
+    ref = await _call_plugin_host(
+        http_request,
+        host,
+        "create_source",
+        scope_id=scope_id,
+        payload={"source_type": request.source_type, "content": request.content},
+        timeout=manifest.spec.change_timeout_seconds,
+        operation=CREATE_SOURCE.operation_id,
+    )
+    result = await application.records.for_scope(scope_id).get_source(ref["source_type"], ref["source_id"])
     response.headers["Location"] = _source_location(result)
     return _source_record_response(result)
 
@@ -2237,14 +3060,17 @@ async def create_subject_source(
             )
         if new_scope:
             await access.bootstrap_subject_scope(connection, principal, target, context=context)
-        elif access.uses_static_preset(principal):
+        if access.uses_static_preset(principal):
             # The subject Scope is resolved inside the atomic dual-write transaction,
             # so materialize the fixed static preset through the same connection.
             bound = access.with_connection(connection)
             await bound.bootstrap_static_scope(principal, target, context=context)
             # Bootstrap is idempotent and must not bypass a previously revoked grant.
-            await bound.require(principal, AccessAction.SCOPE_CONTRIBUTE, ResourceRef.scope(target), context=context)
-        else:
+            if not new_scope:
+                await bound.require(
+                    principal, AccessAction.SCOPE_CONTRIBUTE, ResourceRef.scope(target), context=context
+                )
+        elif not new_scope:
             await access.require(principal, AccessAction.SCOPE_CONTRIBUTE, ResourceRef.scope(target), context=context)
 
     target, sources = await application.subject_sources.create(
@@ -2309,12 +3135,14 @@ async def flush_profile(
     async def on_commit(connection, artifact, candidate):
         if access is None:
             return
-        bound = access.with_connection(connection)
+        if principal is None:
+            raise AccessIdentityRequiredError
+        bound = owner_write_access(access, connection)
         if artifact is not None and await bound.artifact_owner(resource) is None:
             await bound.establish_artifact_owner(
                 resource,
                 principal,
-                idempotency_key=f"profile-owner:{request.scope_id}",
+                idempotency_key=bounded_idempotency_key("profile-owner", request.scope_id),
                 context=context,
             )
         if candidate is not None:
@@ -2324,19 +3152,23 @@ async def flush_profile(
                 family="profile",
                 proposed_owner=principal,
                 target=None if candidate.target is None else resource,
-                idempotency_key=f"candidate-owner:{request.scope_id}:{candidate.candidate_id}",
+                idempotency_key=bounded_idempotency_key("candidate-owner", request.scope_id, candidate.candidate_id),
             )
 
     result = await application.profiles.flush(
         request.scope_id, authorize_snapshot=authorize_snapshot, on_commit=on_commit
+    )
+    await flush_owner_writes(
+        artifact=resource,
+        candidate=None if result.candidate_id is None else (request.scope_id, result.candidate_id),
     )
     return FlushProfileResponse.model_validate(result.model_dump(mode="json"))
 
 
 async def get_source(
     scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
-    source_type: Annotated[Literal["content"], Path()],
-    source_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r"^[\x21-\x7E]+$")],
+    source_type: Annotated[str, Path(min_length=1, max_length=128, pattern=r".*\S.*")],
+    source_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
     http_request: Request,
     application: Annotated[ServerApplication, Depends(_require_application)],
 ) -> SourceRecord:
@@ -2361,9 +3193,18 @@ async def create_artifact(
     http_request: Request,
     application: Annotated[ServerApplication, Depends(_require_application)],
 ) -> ArtifactCreated:
+    if isinstance(request.root, CreatePluginArtifactRequest):
+        return await _create_plugin_artifact(scope_id, request.root, response, http_request, application)
+    builtin = request.root
     result = await application.records.for_scope(scope_id).create_artifact(
-        request.root.family,
-        _artifact_write(request),
+        builtin.root.family,
+        _artifact_write(builtin),
+        **(
+            {"execution_context": _atomic_execution_context(http_request, CREATE_ARTIFACT.operation_id)}
+            if builtin.root.family == "atomic-memory"
+            else {}
+        ),
+        **_artifact_owner_commit(http_request, scope_id, builtin.root.family),
     )
     await _establish_base_artifact_owners(
         http_request,
@@ -2375,12 +3216,65 @@ async def create_artifact(
     return _artifact_created_response(result)
 
 
+async def bind_artifact_handle(
+    scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[\x21-\x7E]+$")],
+    key: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")],
+    request: BindArtifactHandleRequest,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+) -> ArtifactHandleBinding:
+    handle = StableHandle(family=family, key=key)
+    target = ArtifactRef(family=family, artifact_id=request.artifact_id, revision=request.revision)
+    result = await application.records.for_scope(scope_id).bind_artifact_handle(handle, target)
+    return _artifact_handle_binding(handle, result)
+
+
+async def resolve_artifact_handle(
+    scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[\x21-\x7E]+$")],
+    key: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")],
+    application: Annotated[ServerApplication, Depends(_require_application)],
+) -> ArtifactHandleBinding:
+    handle = StableHandle(family=family, key=key)
+    result = await application.records.for_scope(scope_id).resolve_artifact_handle(handle)
+    return _artifact_handle_binding(handle, result)
+
+
+def _artifact_handle_binding(handle: StableHandle, target: ArtifactRef) -> ArtifactHandleBinding:
+    return ArtifactHandleBinding(
+        family=handle.family,
+        key=handle.key,
+        artifact=ArtifactReference(
+            family=target.family,
+            artifact_id=target.artifact_id,
+            revision=target.revision,
+        ),
+    )
+
+
+def _require_strict_query(
+    http_request: Request,
+    parameter_names: set[str],
+    *,
+    repeatable: set[str] | None = None,
+) -> None:
+    if set(http_request.query_params) - parameter_names:
+        raise InvalidBaseAccessRequestError("query", "contains unknown parameters")
+    singleton_names = parameter_names - (repeatable or set())
+    if any(len(http_request.query_params.getlist(name)) > 1 for name in singleton_names):
+        raise InvalidBaseAccessRequestError("query", "parameters must be provided at most once")
+
+
 def _list_artifacts_query(
+    http_request: Request,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     cursor: Annotated[str | None, Query(min_length=1, max_length=4096)] = None,
-    tag: Annotated[list[str] | None, Query(min_length=1, max_length=16)] = None,
+    tag: Annotated[list[str] | None, Query(min_length=1, max_length=MAX_QUERY_TAG_LABELS_CEILING)] = None,
     tag_match: Annotated[TagMatch | None, Query()] = None,
 ) -> ListArtifactsRequest:
+    _require_strict_query(http_request, {"limit", "cursor", "tag", "tag_match"}, repeatable={"tag"})
+    if tag is not None:
+        _require_tag_admission(http_request, len(tag), write=False, location=("query", "tag"))
     if tag is None and tag_match is not None:
         raise InvalidBaseAccessRequestError("tag_match", "requires at least one tag")
     return ListArtifactsRequest.model_validate({"limit": limit, "cursor": cursor, "tag": tag, "tag_match": tag_match})
@@ -2388,12 +3282,12 @@ def _list_artifacts_query(
 
 async def list_artifacts(
     scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
-    family: Annotated[ArtifactReadFamily, Path()],
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9-]*$")],
     request: Annotated[ListArtifactsRequest, Depends(_list_artifacts_query)],
     application: Annotated[ServerApplication, Depends(_require_application)],
 ) -> ArtifactPage:
     result = await application.records.for_scope(scope_id).query_artifacts(
-        family.value,
+        family,
         limit=request.limit,
         cursor=request.cursor,
         **(
@@ -2413,6 +3307,30 @@ async def list_artifacts(
     )
 
 
+async def get_topic_memory_processing_status(
+    request: TopicMemoryProcessingStatusRequest,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+) -> TopicMemoryProcessingStatus:
+    result = await application.topic_memory.for_scope(request.scope_id).processing_status()
+    return TopicMemoryProcessingStatus.model_validate(result.model_dump())
+
+
+async def get_topic_memory_processing_block(
+    request: GetTopicMemoryProcessingBlockRequest,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+) -> TopicMemoryProcessingBlock:
+    result = await application.topic_memory.for_scope(request.scope_id).get_block(request.block_id)
+    return TopicMemoryProcessingBlock.model_validate(result.model_dump())
+
+
+async def retry_topic_memory_processing(
+    request: RetryTopicMemoryProcessingRequest,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+) -> RetryTopicMemoryProcessingResponse:
+    result = await application.topic_memory.for_scope(request.scope_id).retry(request.block_id)
+    return RetryTopicMemoryProcessingResponse.model_validate(result.model_dump())
+
+
 async def flush_topic_memory(
     request: FlushTopicMemoryRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
@@ -2424,11 +3342,65 @@ async def flush_topic_memory(
 async def search_topic_memory(
     request: SearchTopicMemoryRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
+    http_request: Request,
 ) -> SearchTopicMemoryResponse:
+    access = access_control_for_mode(http_request.app.state.access_control, mode=http_request.app.state.access_mode)
+    execution_context = ArtifactSearchExecutionContext(
+        principal=_require_principal() if access is not None else None,
+        access=access,
+        audit=_access_audit_context(SEARCH_TOPIC_MEMORY.operation_id),
+        trusted_local=access is None and http_request.app.state.access_mode == "disabled",
+    )
     result = await application.topic_memory.for_scope(request.scope_id).search(
-        mapping.topic_memory_search_request(request)
+        mapping.topic_memory_search_request(request),
+        **({} if access is None else {"execution_context": execution_context}),
     )
     return mapping.topic_memory_search_response(result)
+
+
+async def search_artifacts(
+    scope_id: _ScopePathId,
+    family: Annotated[str, Path(min_length=1)],
+    request: SearchArtifactsRequest,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+    http_request: Request,
+) -> Response:
+    found = _plugin_family_host(http_request, family)
+    if found is not None:
+        # Plugins search their own families and interpret the whole request; core alone presents scores.
+        manifest, host = found
+        search = request.model_dump(mode="json", exclude_unset=True, exclude={"include_scores"})
+        result = await _call_plugin_host(
+            http_request,
+            host,
+            "search_artifacts",
+            scope_id=scope_id,
+            payload={"search": search, "max_bytes": None},
+            timeout=manifest.spec.change_timeout_seconds,
+            operation=SEARCH_ARTIFACTS.operation_id,
+        )
+        return JSONResponse(
+            content=await _plugin_search_response(
+                application, scope_id, family, result["hits"], include_scores=request.include_scores
+            )
+        )
+    artifacts = getattr(application, "artifacts", None)
+    if artifacts is None:
+        raise ArtifactSearchUnsupported(family, field="family")
+    access = access_control_for_mode(http_request.app.state.access_control, mode=http_request.app.state.access_mode)
+    execution_context = ArtifactSearchExecutionContext(
+        principal=_require_principal() if access is not None else None,
+        access=access,
+        audit=_access_audit_context(SEARCH_ARTIFACTS.operation_id),
+        trusted_local=access is None and http_request.app.state.access_mode == "disabled",
+    )
+    outcome = await artifacts.for_scope(scope_id).search(
+        family,
+        request.model_dump(mode="json", exclude_unset=True),
+        execution_context=execution_context,
+    )
+    result = mapping.artifact_search_response(outcome, include_scores=request.include_scores)
+    return JSONResponse(content=result.model_dump(mode="json", exclude_unset=True))
 
 
 async def get_topic_memory(
@@ -2439,22 +3411,86 @@ async def get_topic_memory(
     return mapping.topic_memory_response(result)
 
 
+async def _plugin_search_response(
+    application: ServerApplication, scope_id: str, family: str, hits: list[dict[str, Any]], *, include_scores: bool
+) -> dict[str, Any]:
+    """Present plugin hits in the generic search shape, reading each exact revision from core."""
+
+    records = application.records.for_scope(scope_id)
+    results = []
+    for hit in hits:
+        ref = hit["ref"]
+        record = await records.get_artifact_revision(family, ref["artifact_id"], ref["revision"])
+        item: dict[str, Any] = {
+            "family": family,
+            "artifact_id": record.artifact_id,
+            "revision": record.revision,
+            "content": record.content,
+            "lineage": {
+                "sources": [source.model_dump(mode="json") for source in record.sources],
+                "artifacts": [artifact.model_dump(mode="json") for artifact in record.artifacts],
+            },
+        }
+        if include_scores:
+            score = hit.get("score")
+            item["scores"] = {
+                "retrieval": 0.0 if score is None else min(max(float(score), 0.0), 1.0),
+                "channels": {}
+                if score is None
+                else {"plugin": {"raw": float(score), "metric": "plugin", "higher_is_better": True}},
+            }
+        results.append(item)
+    return SearchArtifactsResponse.model_validate({"results": results}).model_dump(mode="json", exclude_unset=True)
+
+
+async def get_artifact_rendering(
+    scope_id: _ScopePathId,
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9-]*$")],
+    artifact_id: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[\x21-\x7E]+$")],
+    http_request: Request,
+    revision: Annotated[int | None, Query(ge=1)] = None,
+) -> ArtifactRendering:
+    _require_strict_query(http_request, {"revision"})
+    found = _plugin_family_host(http_request, family)
+    if found is None:
+        raise InvalidBaseAccessRequestError("family", "must be a loaded plugin family")
+    manifest, host = found
+    result = await _call_plugin_host(
+        http_request,
+        host,
+        "render_artifact",
+        scope_id=scope_id,
+        payload={"artifact_id": artifact_id, "revision": revision},
+        timeout=manifest.spec.change_timeout_seconds,
+        operation=GET_ARTIFACT_RENDERING.operation_id,
+    )
+    return ArtifactRendering(
+        family=family,
+        artifact_id=result["ref"]["artifact_id"],
+        revision=result["ref"]["revision"],
+        format=result["format"],
+        text=result["text"],
+    )
+
+
 def _list_artifact_revisions_query(
+    http_request: Request,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     cursor: Annotated[str | None, Query(min_length=1, max_length=4096)] = None,
 ) -> ListArtifactRevisionsRequest:
+    _require_strict_query(http_request, {"limit", "cursor"})
     return ListArtifactRevisionsRequest(limit=limit, cursor=cursor)
 
 
 async def list_artifact_revisions(
     scope_id: _ScopePathId,
-    family: Annotated[ArtifactReadFamily, Path()],
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9-]*$")],
     artifact_id: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[\x21-\x7E]+$")],
     request: Annotated[ListArtifactRevisionsRequest, Depends(_list_artifact_revisions_query)],
     application: Annotated[ServerApplication, Depends(_require_application)],
 ) -> ArtifactRevisionPage:
     result = await application.records.for_scope(scope_id).list_artifact_revisions(
-        family.value, artifact_id, limit=request.limit, cursor=request.cursor
+        family, artifact_id, limit=request.limit, cursor=request.cursor
     )
     return ArtifactRevisionPage(
         items=[_artifact_collection_item_response(item) for item in result.items],
@@ -2499,67 +3535,95 @@ async def generate_prompt_demonstrations(
 
 
 async def get_artifact_tags(
-    scope_id: Annotated[str, Path(min_length=1, max_length=256)],
-    family: Annotated[TaggableArtifactFamily, Path()],
+    scope_id: _ScopePathId,
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9-]*$")],
     artifact_id: Annotated[str, Path(min_length=1, max_length=128)],
     response: Response,
     application: Annotated[ServerApplication, Depends(_require_application)],
     if_none_match: Annotated[str | None, Header(alias="If-None-Match", min_length=1)] = None,
 ) -> ArtifactTagSet | Response:
-    target = ArtifactTagTarget(family=family.value, artifact_id=artifact_id)
+    target = ArtifactTagTarget(family=_tag_family(family), artifact_id=artifact_id)
     result = await application.records.for_scope(scope_id).get_tags(target)
     return _tag_response(result, response, if_none_match=if_none_match)
 
 
 async def replace_artifact_tags(
-    scope_id: Annotated[str, Path(min_length=1, max_length=256)],
-    family: Annotated[TaggableArtifactFamily, Path()],
+    scope_id: _ScopePathId,
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9-]*$")],
     artifact_id: Annotated[str, Path(min_length=1, max_length=128)],
     request: ReplaceArtifactTagsRequest,
     response: Response,
+    http_request: Request,
     application: Annotated[ServerApplication, Depends(_require_application)],
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
 ) -> ArtifactTagSet:
-    target = ArtifactTagTarget(family=family.value, artifact_id=artifact_id)
+    _require_tag_admission(http_request, len(request.tags), write=True, location=("body", "tags"))
+    target = ArtifactTagTarget(family=_tag_family(family), artifact_id=artifact_id)
+    if target.family == "atomic-memory":
+        await _authorize_atomic_tag_write(http_request, scope_id, artifact_id, "replace_artifact_tags")
     result = await application.records.for_scope(scope_id).replace_tags(
         target,
         tuple(tag.root for tag in request.tags),
         expected_etag=_require_artifact_etag(if_match),
+        execution_context=_atomic_execution_context(http_request, "replace_artifact_tags")
+        if target.family == "atomic-memory"
+        else None,
     )
     response.headers["ETag"] = result.etag
     return ArtifactTagSet.model_validate(result.model_dump(mode="json"))
+
+
+def _tag_family(family: str) -> str:
+    if family == BaseArtifactFamily.MEMORY.value:
+        raise BaseOperationNotSupportedError("artifact_family", "memory", "collection tags")
+    return family
 
 
 async def get_memory_entry_tags(
-    scope_id: Annotated[str, Path(min_length=1, max_length=256)],
+    scope_id: _ScopePathId,
     artifact_id: Annotated[str, Path(min_length=1, max_length=128)],
     entry_id: Annotated[str, Path(min_length=1, max_length=128)],
     response: Response,
+    http_request: Request,
     application: Annotated[ServerApplication, Depends(_require_application)],
     if_none_match: Annotated[str | None, Header(alias="If-None-Match", min_length=1)] = None,
 ) -> ArtifactTagSet | Response:
-    target = MemoryEntryTagTarget(artifact_id=artifact_id, entry_id=entry_id)
-    result = await application.records.for_scope(scope_id).get_tags(target)
-    return _tag_response(result, response, if_none_match=if_none_match)
+    raise BaseOperationNotSupportedError("artifact_family", "memory", "entry tags")
 
 
 async def replace_memory_entry_tags(
-    scope_id: Annotated[str, Path(min_length=1, max_length=256)],
+    scope_id: _ScopePathId,
     artifact_id: Annotated[str, Path(min_length=1, max_length=128)],
     entry_id: Annotated[str, Path(min_length=1, max_length=128)],
     request: ReplaceArtifactTagsRequest,
     response: Response,
+    http_request: Request,
     application: Annotated[ServerApplication, Depends(_require_application)],
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
 ) -> ArtifactTagSet:
-    target = MemoryEntryTagTarget(artifact_id=artifact_id, entry_id=entry_id)
-    result = await application.records.for_scope(scope_id).replace_tags(
-        target,
-        tuple(tag.root for tag in request.tags),
-        expected_etag=_require_artifact_etag(if_match),
-    )
-    response.headers["ETag"] = result.etag
-    return ArtifactTagSet.model_validate(result.model_dump(mode="json"))
+    raise BaseOperationNotSupportedError("artifact_family", "memory", "entry tags")
+
+
+def _require_tag_admission(
+    request: Request,
+    count: int,
+    *,
+    write: bool,
+    location: tuple[str | int, ...],
+) -> None:
+    """Reject tag arrays beyond the deployment's effective policy, inside the contract ceiling."""
+
+    limits = request.app.state.tag_limits
+    limit = limits.max_per_artifact if write else limits.max_query_labels
+    if count > limit:
+        kind = "Artifact" if write else "query"
+        raise RequestValidationError([
+            {
+                "type": "too_long",
+                "loc": location,
+                "msg": f"tags must not exceed the deployment's {limit}-label {kind} limit.",
+            }
+        ])
 
 
 def _if_none_match_matches(if_none_match: str | None, etag: str) -> bool:
@@ -2582,17 +3646,22 @@ def _tag_response(
 
 
 async def query_artifact_tags(
-    scope_id: Annotated[str, Path(min_length=1, max_length=256)],
+    scope_id: _ScopePathId,
     request: QueryArtifactTagsRequest,
     http_request: Request,
     application: Annotated[ServerApplication, Depends(_require_application)],
 ) -> ArtifactTagPage:
+    _require_tag_admission(http_request, len(request.tags), write=False, location=("body", "tags"))
     principal = current_principal()
     caller = (
         f"{principal.type}:{principal.id}"
         if principal is not None
         else sha256(http_request.headers.get("authorization", "anonymous").encode()).hexdigest()
     )
+    if any(
+        family.root == BaseArtifactFamily.MEMORY.value for family in request.families or ()
+    ) or TagTargetType.MEMORY_ENTRY in (request.target_types or ()):
+        raise BaseOperationNotSupportedError("artifact_family", "memory", "tag query")
     query = TagQuery.model_validate_json(request.model_dump_json(exclude_none=True))
     result = await application.records.for_scope(scope_id).query_tags(query, caller=caller)
     return ArtifactTagPage.model_validate(result.model_dump(mode="json"))
@@ -2600,8 +3669,9 @@ async def query_artifact_tags(
 
 async def get_artifact(
     scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
-    family: Annotated[ArtifactReadFamily, Path()],
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9-]*$")],
     artifact_id: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[\x21-\x7E]+$")],
+    http_request: Request,
     response: Response,
     application: Annotated[ServerApplication, Depends(_require_application)],
     if_none_match: Annotated[
@@ -2609,7 +3679,15 @@ async def get_artifact(
         Header(alias="If-None-Match", min_length=1),
     ] = None,
 ) -> ArtifactRevision | Response:
-    result = await application.records.for_scope(scope_id).get_artifact(family.value, artifact_id)
+    result = await application.records.for_scope(scope_id).get_artifact(
+        family,
+        artifact_id,
+        **(
+            {"execution_context": _atomic_execution_context(http_request, GET_ARTIFACT.operation_id)}
+            if family == "atomic-memory"
+            else {}
+        ),
+    )
     etag = _artifact_etag(result.revision)
     if _if_none_match_matches(if_none_match, etag):
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
@@ -2619,7 +3697,7 @@ async def get_artifact(
 
 async def replace_artifact(
     scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
-    family: Annotated[BaseArtifactFamily, Path()],
+    family_name: Annotated[str, Path(alias="family", min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9-]*$")],
     artifact_id: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[\x21-\x7E]+$")],
     request: ReplaceArtifactRequest,
     response: Response,
@@ -2627,38 +3705,301 @@ async def replace_artifact(
     application: Annotated[ServerApplication, Depends(_require_application)],
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
 ) -> ArtifactRevision:
+    from powercontext.builtin.plugins.families import is_plugin_family
+
+    if is_plugin_family(family_name):
+        return await _replace_plugin_artifact(
+            scope_id, family_name, artifact_id, response, http_request, application, if_match
+        )
+    try:
+        family = BaseArtifactFamily(family_name)
+    except ValueError:
+        raise BaseValueNotFoundError("artifact_family", family_name) from None
+    if family.value == "memory":
+        raise BaseOperationNotSupportedError("artifact_family", "memory", "collection writes")
     expected_etag = _require_artifact_etag(if_match)
-    previous_memory_entries: frozenset[str] = frozenset()
-    if family is BaseArtifactFamily.MEMORY:
-        current = await application.records.for_scope(scope_id).get_artifact(family.value, artifact_id)
-        previous_memory_entries = _memory_manifest_entry_ids(current)
+    principal = current_principal()
     result = await application.records.for_scope(scope_id).replace_artifact(
         family.value,
         artifact_id,
         expected_etag,
         _artifact_write(request),
+        actor_type=None if principal is None else principal.type,
+        actor_id=None if principal is None else principal.id,
+        **(
+            {"execution_context": _atomic_execution_context(http_request, REPLACE_ARTIFACT.operation_id)}
+            if family.value == "atomic-memory"
+            else {}
+        ),
     )
     await _establish_new_memory_entry_owners(
         http_request,
         result,
-        previous_entry_ids=previous_memory_entries,
+        previous_entry_ids=frozenset(),
         operation=REPLACE_ARTIFACT.operation_id,
     )
     response.headers["ETag"] = _artifact_etag(result.revision)
     return _artifact_revision_response(result)
 
 
+PLUGIN_API_JSON_BODY_BYTES = 1024 * 1024
+
+
+class PluginCallError(Exception):
+    """A plugin host outcome that becomes the shared HTTP error envelope."""
+
+    def __init__(self, status_code: int, code: str, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.status = status_code
+        self.code = code
+        self.message = message
+        self.details = details
+
+
+_PLUGIN_OUTCOMES = {
+    "not_implemented": (422, "plugin_operation_not_supported", "The plugin does not support this operation."),
+    "forbidden": (403, "access_denied", "The caller is not allowed to perform this operation."),
+    "not_found": (404, "not_found", "The requested resource was not found."),
+    "precondition_failed": (412, "precondition_failed", "The Artifact changed after it was read."),
+    "conflict": (409, "conflict", "The Artifact changed after it was read."),
+    "contract_violation": (502, "plugin_contract_violation", "The plugin did not complete its agreed write."),
+    "model_unavailable": (503, "model_unavailable", "The Server has no model of the kind the plugin needs."),
+    "error": (500, "plugin_error", "The plugin failed."),
+}
+
+
+async def _call_plugin_host(
+    http_request: Request,
+    host: Any,
+    method: str,
+    *,
+    scope_id: str | None,
+    payload: dict[str, Any],
+    timeout: float,  # noqa: ASYNC109 - forwarded to the host as its deadline
+    operation: str,
+    body: Any = None,
+) -> Any:
+    """Forward an authenticated request to the plugin host and translate its outcome."""
+
+    from powercontext.server.plugin_hosts import PluginHostTimeout, PluginHostUnavailable
+
+    access = access_control_for_mode(http_request.app.state.access_control, mode=http_request.app.state.access_mode)
+    caller = None if access is None else _require_principal()
+    audit = None if access is None else _access_audit_context(operation)
+    try:
+        response = await host.call(
+            method, scope_id=scope_id, caller=caller, audit=audit, payload=payload, body=body, timeout=timeout
+        )
+    except PluginHostUnavailable:
+        raise PluginCallError(503, "plugin_unavailable", "The plugin is temporarily unavailable.") from None
+    except PluginHostTimeout:
+        raise PluginCallError(504, "plugin_timeout", "The plugin did not finish within its time limit.") from None
+    if response.outcome == "ok":
+        return response.result
+    if response.outcome == "invalid_content":
+        details = None if response.field is None else {"field": response.field}
+        raise PluginCallError(422, "invalid_content", response.message or "The plugin rejected the content.", details)
+    if response.outcome == "api_error":
+        raise PluginCallError(response.status or 400, response.field or "plugin_error", response.message or "")
+    status_code, code, message = _PLUGIN_OUTCOMES[response.outcome]
+    raise PluginCallError(status_code, code, message)
+
+
+def _plugin_family_host(http_request: Request, family: str) -> tuple[Any, Any] | None:
+    manager = http_request.app.state.plugin_manager
+    return None if manager is None else manager.host_for_family(family)
+
+
+async def _plugin_governance(
+    http_request: Request, scope_id: str, family: str, ids: Sequence[str], result: dict[str, Any]
+) -> ArtifactGovernanceResponse:
+    """Report the governance the plugin's change committed; a record it left unchanged is read as it is now."""
+
+    committed = {item["ref"]["artifact_id"]: item for item in result["records"]}
+    scoped = _merge_scope(http_request, scope_id, family)
+    context = _artifact_execution_context(http_request, "get_artifact_governance")
+    records = []
+    for artifact_id in ids:
+        item = committed.get(artifact_id)
+        if item is None:
+            records.append(_governance_record(await scoped.get(artifact_id, context=context)))
+            continue
+        records.append(
+            ArtifactGovernanceRecord(
+                artifact=_artifact_reference(ArtifactRef.model_validate(item["ref"])),
+                lifecycle_state=TransportArtifactLifecycleState(item["lifecycle_state"]),
+                state_version=item["governance_generation"],
+                merged_into_id=item["merged_into_id"],
+            )
+        )
+    return ArtifactGovernanceResponse(changed=True, records=records)
+
+
+async def _replace_plugin_artifact(
+    scope_id: str,
+    family: str,
+    artifact_id: str,
+    response: Response,
+    http_request: Request,
+    application: ServerApplication,
+    if_match: str | None,
+) -> ArtifactRevision:
+    expected_etag = _require_artifact_etag(if_match)
+    # Plugin content is opaque: forward the submitted JSON, not a built-in model's re-serialization.
+    body = await http_request.json()
+    content = body.get("content") if isinstance(body, dict) else None
+    if not isinstance(content, dict) or set(body) != {"content"}:
+        raise InvalidBaseAccessRequestError("content", "must be the complete plugin content object")
+    prefix, _, number = expected_etag.strip('"').partition(":")
+    if prefix != "revision" or not number.isdigit():
+        raise ArtifactRevisionPreconditionError(expected_etag, expected_etag)
+    expected_revision = int(number)
+    found = _plugin_family_host(http_request, family)
+    if found is None:
+        raise BaseValueNotFoundError("artifact_family", family)
+    manifest, host = found
+    written = await _call_plugin_host(
+        http_request,
+        host,
+        "update_artifact",
+        scope_id=scope_id,
+        payload={"artifact_id": artifact_id, "expected_revision": expected_revision, "content": content},
+        timeout=manifest.spec.change_timeout_seconds,
+        operation=REPLACE_ARTIFACT.operation_id,
+    )
+    # The revision this change committed, not a head a later write may already have replaced.
+    result = await application.records.for_scope(scope_id).get_artifact_revision(
+        family, artifact_id, written["artifact"]["ref"]["revision"]
+    )
+    response.headers["ETag"] = _artifact_etag(result.revision)
+    return _artifact_revision_response(result)
+
+
+async def _create_plugin_artifact(
+    scope_id: str,
+    request: CreatePluginArtifactRequest,
+    response: Response,
+    http_request: Request,
+    application: ServerApplication,
+) -> ArtifactCreated:
+    found = _plugin_family_host(http_request, request.family)
+    if found is None:
+        # Like the other generic routes, a family no loaded plugin provides is an invalid request.
+        raise InvalidBaseAccessRequestError("family", "must be a built-in or loaded plugin family")
+    manifest, host = found
+    result = await _call_plugin_host(
+        http_request,
+        host,
+        "create_artifact",
+        scope_id=scope_id,
+        payload={"artifact_id": uuid4().hex, "content": request.content},
+        timeout=manifest.spec.change_timeout_seconds,
+        operation=CREATE_ARTIFACT.operation_id,
+    )
+    ref = result["artifact"]["ref"]
+    created = await application.records.for_scope(scope_id).get_artifact_revision(
+        request.family, ref["artifact_id"], ref["revision"]
+    )
+    response.headers["Location"] = _artifact_location(created)
+    response.headers["ETag"] = _artifact_etag(created.revision)
+    return _artifact_created_response(created)
+
+
+async def call_plugin_api(name: str, path: str, http_request: Request) -> Response:  # noqa: C901 - one route from match to response
+    """Mount every plugin route under ``/v1/plugins/{name}/api``; the host authorizes and handles it."""
+
+    from starlette.routing import compile_path
+
+    manager = _require_plugin_manager(http_request)
+    target = "/" + path
+    ceiling = http_request.app.state.plugin_api_max_body_bytes
+    runner_version = http_request.headers.get("x-powercontext-plugin-version")
+    while True:
+        # One plugin version serves the whole request: its route decides how the body is read, and
+        # its host receives the call. A reload while the body arrives starts over with the new version.
+        manifest = manager.loaded_manifest(name)
+        if manifest is None or manifest.spec.api is None:
+            raise BaseValueNotFoundError("plugin", name)
+        if runner_version is not None and (manifest.source is None or not manifest.source.accepts(runner_version)):
+            # A device's copy of the plugin calls its own routes here; versions follow the Source plugin range.
+            raise PluginCallError(
+                409, "plugin_version_incompatible", "This Server does not accept the plugin version of the caller."
+            )
+        host = manager.host(name)
+        routes = sorted(manifest.spec.api.routes, key=lambda route: "{" in route.path)
+        for route in routes:
+            if route.method != http_request.method:
+                continue
+            pattern, _, _ = compile_path(route.path)
+            matched = pattern.match(target)
+            if matched is not None:
+                break
+        else:
+            raise BaseValueNotFoundError("plugin_route", f"{http_request.method} {target}")
+        raw = b""
+        if route.body != "none":
+            default = PLUGIN_API_JSON_BODY_BYTES if route.body == "json" else ceiling
+            limit = min(route.max_body_bytes or default, ceiling)
+            declared = http_request.headers.get("content-length", "")
+            if declared.isdecimal() and int(declared) > limit:
+                raise PluginCallError(413, "request_too_large", "The request body is too large.")
+            raw = await http_request.body()
+            if len(raw) > limit:
+                raise PluginCallError(413, "request_too_large", "The request body is too large.")
+        if manager.loaded_manifest(name) is manifest:
+            break
+    body: Any = None
+    if route.body == "json":
+        try:
+            body = json.loads(raw or b"null")
+        except ValueError:
+            raise PluginCallError(422, "invalid_json", "The request body is not JSON.") from None
+    elif route.body == "binary":
+        body = raw
+    result = await _call_plugin_host(
+        http_request,
+        host,
+        "api",
+        scope_id=None,
+        payload={
+            "method": route.method,
+            "route": route.path,
+            "path_params": matched.groupdict(),
+            "query": {key: http_request.query_params.getlist(key) for key in http_request.query_params},
+        },
+        body=body,
+        timeout=route.timeout_seconds,
+        operation=f"plugin:{name}:{route.handler}",
+    )
+    kind = result[0]
+    if kind == "none":
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    if kind == "binary":
+        _, content, content_type, filename = result
+        if len(content) > ceiling:
+            raise PluginCallError(500, "plugin_error", "The plugin response is too large.")
+        headers = {} if filename is None else {"Content-Disposition": f'attachment; filename="{filename}"'}
+        return Response(content=content, media_type=content_type, headers=headers)
+    return JSONResponse(content=result[1])
+
+
 async def get_artifact_revision(
     scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
-    family: Annotated[ArtifactReadFamily, Path()],
+    family: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9-]*$")],
     artifact_id: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[\x21-\x7E]+$")],
     revision: Annotated[int, Path(ge=1)],
+    http_request: Request,
     application: Annotated[ServerApplication, Depends(_require_application)],
 ) -> ArtifactRevision:
     result = await application.records.for_scope(scope_id).get_artifact_revision(
-        family.value,
+        family,
         artifact_id,
         revision,
+        **(
+            {"execution_context": _atomic_execution_context(http_request, GET_ARTIFACT_REVISION.operation_id)}
+            if family == "atomic-memory"
+            else {}
+        ),
     )
     return _artifact_revision_response(result)
 
@@ -2666,32 +4007,42 @@ async def get_artifact_revision(
 def _source_record_response(value: RuntimeSourceRecord) -> SourceRecord:
     return SourceRecord(
         scope_id=value.scope_id,
-        source_type=SourceType(value.source_type),
+        source_type=value.source_type,
         source_id=value.source_id,
         content=value.content,
+        metadata=value.metadata,
         position=value.position,
         content_digest=value.content_digest,
     )
 
 
+def _transport_actor(actor: ArtifactRevisionActor | None) -> TransportAccessPrincipal | None:
+    if actor is None:
+        return None
+    return TransportAccessPrincipal(type=actor.type, id=actor.id)
+
+
 def _artifact_revision_response(value: RuntimeArtifactRecord) -> ArtifactRevision:
     return ArtifactRevision(
         scope_id=value.scope_id,
-        family=ArtifactReadFamily(value.family),
+        family=value.family,
         artifact_id=value.artifact_id,
         revision=value.revision,
         content=value.content,
         sources=[mapping.source_type_reference(ref) for ref in value.sources],
         artifacts=[mapping.artifact_reference(ref) for ref in value.artifacts],
-        memory_citations=[mapping.transport_citation(ref) for ref in value.memory_citations],
         content_digest=value.content_digest,
+        created_at=value.created_at,
+        created_by=_transport_actor(value.created_by),
+        restored_from_revision=value.restored_from_revision,
+        reason=value.reason,
     )
 
 
-def _artifact_created_response(value: RuntimeArtifactCreated) -> ArtifactCreated:
+def _artifact_created_response(value: RuntimeArtifactCreated | RuntimeArtifactRecord) -> ArtifactCreated:
     return ArtifactCreated(
         scope_id=value.scope_id,
-        family=BaseArtifactFamily(value.family),
+        family=ArtifactReadFamily(value.family),
         artifact_id=value.artifact_id,
         revision=value.revision,
         sources=[mapping.source_type_reference(ref) for ref in value.sources],
@@ -2702,7 +4053,7 @@ def _artifact_created_response(value: RuntimeArtifactCreated) -> ArtifactCreated
 def _artifact_collection_item_response(value: RuntimeArtifactCollectionItem) -> ArtifactCollectionItem:
     return ArtifactCollectionItem(
         scope_id=value.scope_id,
-        family=ArtifactReadFamily(value.family),
+        family=value.family,
         artifact_id=value.artifact_id,
         revision=value.revision,
         sources=[mapping.source_type_reference(ref) for ref in value.sources],
@@ -2712,15 +4063,24 @@ def _artifact_collection_item_response(value: RuntimeArtifactCollectionItem) -> 
         summary=value.summary,
         published_at=value.published_at,
         source_count=value.source_count,
+        created_at=value.created_at,
+        created_by=_transport_actor(value.created_by),
+        restored_from_revision=value.restored_from_revision,
+        reason=value.reason,
     )
 
 
-def _artifact_write(value: CreateArtifactRequest | ReplaceArtifactRequest) -> RuntimeArtifactWrite:
-    content = value.root.content
+def _artifact_write(value: CreateBuiltinArtifactRequest | ReplaceArtifactRequest) -> RuntimeArtifactWrite:
+    root = value.root
+    if isinstance(root, ReplacePluginArtifactRequest):
+        raise InvalidBaseAccessRequestError("content", "does not match a built-in Artifact contract")
+    content = root.content
     if isinstance(content, TransportHandoffContent):
         content = mapping.runtime_handoff_content(content)
     return RuntimeArtifactWrite(
         prompt_key=value.root.prompt_key.value if isinstance(value.root, CreatePromptArtifactRequest) else None,
+        restored_from_revision=getattr(value.root, "restored_from_revision", None),
+        reason=getattr(value.root, "reason", None),
         content=cast(
             dict[str, JsonValue],
             content.model_dump(
@@ -2737,7 +4097,7 @@ def _source_location(value: RuntimeSourceRecord) -> str:
     return f"/v1/scopes/{scope_id}/sources/{source_type}/{source_id}"
 
 
-def _artifact_location(value: RuntimeArtifactCreated) -> str:
+def _artifact_location(value: RuntimeArtifactCreated | RuntimeArtifactRecord) -> str:
     artifact_id = quote(value.artifact_id, safe="")
     scope_id = quote(value.scope_id, safe="")
     family = quote(value.family, safe="")
@@ -2763,12 +4123,64 @@ def _require_report_size(estimated_bytes: int, report: Any) -> None:
     )
 
 
+def _source_content_characters(content: JsonValue) -> int:
+    """Characters of the stored Content Source text: raw for strings, canonical JSON otherwise."""
+
+    if isinstance(content, str):
+        return len(content)
+    try:
+        return len(rfc8785.dumps(cast(Any, content)).decode("utf-8"))
+    except (TypeError, ValueError):
+        # Persistence validates JSON content and reports the contract violation.
+        return 0
+
+
+def _require_source_content_length(request: Request, content: JsonValue, location: tuple[str | int, ...]) -> None:
+    """Enforce the deployment's effective Content Source limit behind the schema's storage ceiling."""
+
+    limit = request.app.state.source_content_max_chars
+    if _source_content_characters(content) > limit:
+        raise RequestValidationError([
+            {
+                "type": "string_too_long",
+                "loc": location,
+                "msg": f"Content must not exceed the deployment's {limit}-character Source limit.",
+            }
+        ])
+
+
 async def capture_content_source(
     request: CaptureContentSourceRequest,
+    http_request: Request,
     application: Annotated[ServerApplication, Depends(_require_application)],
 ) -> CaptureContentSourceResponse:
     _reject_reserved_handoff_receipt_content(request.content)
+    _require_source_content_length(http_request, request.content, ("body", "content"))
     result = await application.sources.for_scope(request.scope_id).capture(mapping.capture_request(request))
+    return mapping.capture_response(result)
+
+
+async def capture_content_sources(
+    request: CaptureContentSourcesRequest,
+    http_request: Request,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+) -> CaptureContentSourcesResponse:
+    for index, item in enumerate(request.sources):
+        _reject_reserved_handoff_receipt_content(item.content)
+        _require_source_content_length(http_request, item.content, ("body", "sources", index, "content"))
+    results = await application.sources.for_scope(request.scope_id).capture_many(mapping.capture_requests(request))
+    return mapping.captures_response(results)
+
+
+async def capture_working_note(
+    request: CaptureWorkingNoteRequest,
+    http_request: Request,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+) -> CaptureContentSourceResponse:
+    _require_source_content_length(http_request, request.content, ("body", "content"))
+    result = await application.sources.for_scope(request.scope_id).capture_working_note(
+        mapping.working_note_capture_request(request)
+    )
     return mapping.capture_response(result)
 
 
@@ -2791,7 +4203,26 @@ async def get_connector_checkpoint(
 async def submit_source_observation(
     request: SubmitSourceObservationRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
+    http_request: Request,
 ) -> SourceObservationReceipt:
+    if request.plugin is not None:
+        manifest, host = _accepted_source_plugin(http_request, request.plugin)
+        if not any(item["name"] == request.observation.source_type for item in manifest.source_manifests):
+            raise PluginCallError(422, "invalid_content", "The Source type does not belong to this plugin.")
+        _require_declared_scope(manifest, request.scope_id)
+        if host is None:
+            raise PluginCallError(503, "plugin_unavailable", "The plugin is temporarily unavailable.")
+        # The Server's own plugin version resolves and projects what the runner collected.
+        projected = await _call_plugin_host(
+            http_request,
+            host,
+            "project_source",
+            scope_id=request.scope_id,
+            payload={"observation": request.observation.model_dump(mode="json")},
+            timeout=manifest.spec.change_timeout_seconds,
+            operation=SUBMIT_SOURCE_OBSERVATION.operation_id,
+        )
+        request = request.model_copy(update={"observation": type(request.observation).model_validate(projected)})
     result = await application.ingestion.submit(mapping.submit_source_observation_request(request))
     return mapping.source_observation_receipt_response(result)
 
@@ -2799,9 +4230,451 @@ async def submit_source_observation(
 async def commit_connector_checkpoint(
     request: CommitConnectorCheckpointRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
+    http_request: Request,
 ) -> ConnectorCheckpointState:
-    result = await application.ingestion.commit(mapping.commit_connector_checkpoint_request(request))
+    from powercontext.builtin.runtime.models import CollectionCommit
+
+    if request.plugin is not None:
+        _accepted_source_plugin(http_request, request.plugin)
+    principal = _runner_principal()
+    status = request.status
+    # Whether the binding is a collection target is decided with the commit, from what is stored; the
+    # caller and what it reports go along so that the decision never depends on the request's optional fields.
+    collection = CollectionCommit(
+        principal_type=principal.type,
+        principal_id=principal.id,
+        plugin=None if request.plugin is None else request.plugin.name,
+        config_version=request.config_version,
+        succeeded=None if status is None else status.succeeded,
+        error_code=None if status is None else status.error_code,
+        error_message=None if status is None else status.error_message,
+    )
+    runtime_request = mapping.commit_connector_checkpoint_request(request).model_copy(update={"collection": collection})
+    result = await application.ingestion.commit(runtime_request)
     return mapping.connector_checkpoint_response(result)
+
+
+def _caller_id() -> str:
+    principal = current_principal()
+    return "local" if principal is None else f"{principal.type}:{principal.id}"
+
+
+def _require_declared_scope(manifest: Any, scope_id: str) -> None:
+    """A plugin that declares its Scopes writes Sources only there, whichever path they arrive by."""
+
+    scopes = manifest.spec.scopes
+    if scopes is not None and scope_id not in scopes:
+        raise PluginCallError(403, "access_denied", "The Scope is outside the plugin's declared scopes.")
+
+
+def _accepted_source_plugin(http_request: Request, plugin: Any) -> tuple[Any, Any]:
+    """The loaded Source plugin a runner used, when this Server accepts the runner's version."""
+
+    found = _require_plugin_manager(http_request).source_plugin(plugin.name)
+    if found is None or found[0].source is None or not found[0].source.accepts(plugin.version):
+        raise PluginCallError(
+            409,
+            "plugin_version_incompatible",
+            "This Server does not accept the plugin version; upgrade the Server first, then the runner.",
+        )
+    return found
+
+
+def _runner_principal() -> Any:
+    """The identity a runner is registered under: the authenticated principal's type and identifier."""
+
+    from powercontext.builtin.persistence.source_collection import LOCAL_PRINCIPAL, RunnerPrincipal
+
+    principal = current_principal()
+    return LOCAL_PRINCIPAL if principal is None else RunnerPrincipal(principal.type, principal.id)
+
+
+async def _own_runner(connection: Any, repository: Any, runner: str) -> Any:
+    """The registered runner of this name, when the caller is the principal that registered it."""
+
+    from powercontext.builtin.persistence.source_collection import SourceCollectionError
+
+    record = await repository.runner(connection, runner)
+    if record is None:
+        raise SourceCollectionError(404, "runner_not_registered", "The runner is not registered; register it first.")
+    if record.principal != _runner_principal():
+        raise SourceCollectionError(
+            403, "access_denied", "A runner syncs and reports only as the principal it is registered under."
+        )
+    return record
+
+
+async def _runner_assigner(http_request: Request, runner: str, operation: str) -> Any:
+    """Authorize deciding what a runner collects; the principal the runner must still belong to at the write.
+
+    A device runner collects with its device's credential, network position, and files, so only the
+    principal that registered it, or an administrator, gives it work. The Server's runner is an
+    operator's. None means an administrator decided, for whichever principal the runner belongs to.
+    """
+
+    from powercontext.builtin.persistence.source_collection import SERVER_RUNNER, SourceCollectionRepository
+
+    if runner == SERVER_RUNNER:
+        await _require_server_admin(http_request, operation)
+        return None
+    caller = _runner_principal()
+    async with _require_plugin_manager(http_request).database.transaction() as connection:
+        record = await SourceCollectionRepository().runner(connection, runner)
+    if record is not None and record.principal != caller:
+        await _require_server_admin(http_request, operation)
+        return None
+    return caller
+
+
+async def _require_server_admin(http_request: Request, operation: str) -> None:
+    access = access_control_for_mode(http_request.app.state.access_control, mode=http_request.app.state.access_mode)
+    if access is None:
+        return
+    await access.require(
+        _require_principal(),
+        AccessAction.SERVER_ADMIN,
+        ResourceRef.server(access.deployment_id),
+        context=_access_audit_context(operation),
+    )
+
+
+def _capability(manager: Any, name: str, version: str | None, error: str | None) -> dict[str, Any]:
+    found = manager.source_plugin(name)
+    declared = None if found is None else found[0].source
+    target = None if declared is None else declared.target
+    return {
+        "name": name,
+        "version": version,
+        "error": error,
+        "compatible": declared is not None and error is None and version is not None and declared.accepts(version),
+        "description": None if target is None else target.description,
+        "parameters_schema": None if target is None else target.parameters_schema,
+        "identity": None if target is None else {key: list(steps) for key, steps in target.identity.items()},
+    }
+
+
+async def list_source_runners(http_request: Request) -> SourceRunnerPage:
+    from powercontext.builtin.persistence.source_collection import SERVER_RUNNER, SourceCollectionRepository
+
+    manager = _require_plugin_manager(http_request)
+    async with manager.database.transaction() as connection:
+        runners = await SourceCollectionRepository().runners(connection)
+    collecting = [
+        (name, declared.version)
+        for name in sorted(manager.plugins)
+        if (manifest := manager.loaded_manifest(name)) is not None
+        and (declared := manifest.source) is not None
+        and declared.collect is not None
+    ]
+    items: list[dict[str, Any]] = [
+        {
+            "runner": SERVER_RUNNER,
+            "display_name": SERVER_RUNNER,
+            "last_seen_at": None,
+            "capabilities": [_capability(manager, name, version, None) for name, version in collecting],
+        }
+    ]
+    for runner in runners:
+        if runner.runner == SERVER_RUNNER:
+            continue
+        capabilities = []
+        for item in runner.capabilities:
+            version, error = item.get("version"), item.get("error")
+            capabilities.append(
+                _capability(
+                    manager,
+                    str(item["name"]),
+                    None if version is None else str(version),
+                    None if error is None else str(error),
+                )
+            )
+        items.append({
+            "runner": runner.runner,
+            "display_name": runner.display_name,
+            "last_seen_at": runner.last_seen_at,
+            "capabilities": capabilities,
+        })
+    return SourceRunnerPage.model_validate({"items": items})
+
+
+async def sync_source_runner(
+    runner: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:@-]*$")],
+    request: SourceRunnerSyncRequest,
+    http_request: Request,
+) -> SourceRunnerSyncResult:
+    from powercontext.builtin.persistence.connectors import ConnectorCheckpointRepository
+    from powercontext.builtin.persistence.source_collection import (
+        SERVER_RUNNER,
+        TARGET_CHECKPOINT_VERSION,
+        SourceCollectionError,
+        SourceCollectionRepository,
+    )
+    from powercontext.sources import ConnectorBinding
+
+    if runner == SERVER_RUNNER:
+        raise SourceCollectionError(403, "access_denied", "The name server is reserved for the Server's own runner.")
+    manager = _require_plugin_manager(http_request)
+    accepted = []
+    rejected = []
+    for plugin in request.plugins:
+        found = manager.source_plugin(plugin.name)
+        declared = None if found is None else found[0].source
+        if declared is None or declared.collect is None:
+            rejected.append({"name": plugin.name, "code": "plugin_not_loaded"})
+        elif plugin.error is None and plugin.version is not None and declared.accepts(plugin.version):
+            accepted.append(plugin.name)
+        elif plugin.error is None:
+            rejected.append({"name": plugin.name, "code": "plugin_version_incompatible"})
+    repository = SourceCollectionRepository()
+    checkpoints = ConnectorCheckpointRepository()
+    async with manager.database.transaction() as connection:
+        # A sync never creates a runner: the name must be registered, by this principal. The record is
+        # held first, so it is not deleted or registered again by someone else before the sync is recorded.
+        await repository.lock_runner(connection, runner)
+        await _own_runner(connection, repository, runner)
+        await repository.record_sync(connection, runner, [plugin.model_dump(mode="json") for plugin in request.plugins])
+        targets = []
+        for target in await repository.assigned(connection, runner, accepted):
+            checkpoint = await checkpoints.load(
+                connection,
+                ConnectorBinding(
+                    scope_id=target.scope_id,
+                    binding_id=target.target_id,
+                    connector_name=target.capability,
+                    connector_version=TARGET_CHECKPOINT_VERSION,
+                ),
+            )
+            targets.append({
+                "scope_id": target.scope_id,
+                "target_id": target.target_id,
+                "capability": target.capability,
+                "parameters": target.parameters,
+                "config_version": target.config_version,
+                "checkpoint": checkpoint,
+            })
+    return SourceRunnerSyncResult.model_validate({"targets": targets, "rejected": rejected})
+
+
+async def delete_source_runner(
+    runner: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:@-]*$")],
+    http_request: Request,
+) -> Response:
+    from powercontext.builtin.persistence.source_collection import SourceCollectionError, SourceCollectionRepository
+
+    repository = SourceCollectionRepository()
+    database = _require_plugin_manager(http_request).database
+    async with database.transaction() as connection:
+        record = await repository.runner(connection, runner)
+    if record is None:
+        raise SourceCollectionError(404, "not_found", "The runner was not found.")
+    if record.principal != _runner_principal():
+        # Other principals' records are an operator's to remove.
+        await _require_server_admin(http_request, DELETE_SOURCE_RUNNER.operation_id)
+    async with database.transaction() as connection:
+        await repository.delete_runner(connection, record)
+    return Response(status_code=204)
+
+
+def _runner_registration(runner: Any) -> SourceRunnerRegistration:
+    return SourceRunnerRegistration(runner=runner.runner, display_name=runner.display_name)
+
+
+async def register_source_runner(
+    request: SourceRunnerRegisterRequest, http_request: Request, response: Response
+) -> SourceRunnerRegistration:
+    from powercontext.builtin.persistence.source_collection import SourceCollectionRepository
+
+    if (request.name is None) == (request.registration_id is None) or (
+        request.name is not None and request.suggested_name is not None
+    ):
+        raise InvalidBaseAccessRequestError(
+            "name", "give either registration_id, optionally with suggested_name, or name"
+        )
+    repository = SourceCollectionRepository()
+    principal = _runner_principal()
+    async with _require_plugin_manager(http_request).database.transaction() as connection:
+        if request.name is not None:
+            runner, created = await repository.register_fixed(connection, principal, request.name)
+        else:
+            assert request.registration_id is not None  # noqa: S101 - checked above
+            runner, created = await repository.register_suggested(
+                connection, principal, request.registration_id, request.suggested_name
+            )
+    if not created:
+        response.status_code = 200
+    return _runner_registration(runner)
+
+
+async def update_source_runner(
+    runner: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:@-]*$")],
+    request: SourceRunnerUpdateRequest,
+    http_request: Request,
+) -> SourceRunnerRegistration:
+    from powercontext.builtin.persistence.source_collection import SourceCollectionRepository
+
+    async with _require_plugin_manager(http_request).database.transaction() as connection:
+        updated = await SourceCollectionRepository().set_display_name(connection, runner, request.display_name.strip())
+    return _runner_registration(updated)
+
+
+def _source_target_response(target: Any) -> SourceTarget:
+    return SourceTarget.model_validate({
+        "scope_id": target.scope_id,
+        "target_id": target.target_id,
+        "runner": target.runner,
+        "capability": target.capability,
+        "target_key": target.target_key,
+        "parameters": target.parameters,
+        "enabled": target.enabled,
+        "config_version": target.config_version,
+        "updated_at": target.updated_at,
+        "updated_by": target.updated_by,
+        "status": vars(target.status),
+    })
+
+
+def _target_key(manager: Any, capability: str, parameters: dict[str, Any]) -> str:
+    from powercontext.builtin.portability.bundle import BundleFormatError, require_exportable_target_parameters
+    from powercontext.sources.collection import InvalidTargetParameters, target_key, validate_parameters
+
+    found = manager.source_plugin(capability)
+    declared = None if found is None else found[0].source
+    if declared is None or declared.target is None:
+        raise InvalidBaseAccessRequestError("capability", "must be a loaded Source plugin that collects")
+    try:
+        validate_parameters(declared.target.parameters_schema, parameters)
+        key = target_key(capability, parameters, declared.target.identity)
+    except InvalidTargetParameters as error:
+        raise PluginCallError(422, "invalid_parameters", str(error)) from None
+    try:
+        # Targets are stored centrally, shown to the Scope's readers, and exported with the Scope.
+        require_exportable_target_parameters(parameters)
+    except BundleFormatError:
+        raise PluginCallError(
+            422, "invalid_parameters", "Target parameters cannot hold credentials; the plugin reads them on its runner."
+        ) from None
+    return key
+
+
+async def create_source_target(
+    scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
+    request: SourceTargetCreateRequest,
+    http_request: Request,
+    response: Response,
+) -> SourceTarget:
+    from powercontext.builtin.persistence.source_collection import SERVER_RUNNER, SourceCollectionRepository
+
+    owner = await _runner_assigner(http_request, request.runner, PC_SOURCE_ADD.operation_id)
+    manager = _require_plugin_manager(http_request)
+    key = _target_key(manager, request.capability, request.parameters)
+    found = manager.source_plugin(request.capability)
+    assert found is not None  # noqa: S101 - _target_key refused an unknown capability
+    _require_declared_scope(found[0], scope_id)
+    async with manager.database.transaction() as connection:
+        target, created = await SourceCollectionRepository().add_target(
+            connection,
+            scope_id=scope_id,
+            runner=request.runner,
+            capability=request.capability,
+            target_key=key,
+            parameters=request.parameters,
+            actor=_caller_id(),
+            owner=owner,
+        )
+    if not created:
+        response.status_code = 200
+    elif request.runner == SERVER_RUNNER:
+        await manager.request_collection(request.capability, scope_id)
+    return _source_target_response(target)
+
+
+async def list_source_targets(
+    scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")], http_request: Request
+) -> SourceTargetPage:
+    from powercontext.builtin.persistence.source_collection import SourceCollectionRepository
+
+    async with _require_plugin_manager(http_request).database.transaction() as connection:
+        targets = await SourceCollectionRepository().targets(connection, scope_id)
+    return SourceTargetPage(items=[_source_target_response(target) for target in targets])
+
+
+async def _managed_target(http_request: Request, scope_id: str, target_id: str, operation: str) -> Any:
+    from powercontext.builtin.persistence.source_collection import SERVER_RUNNER, SourceCollectionRepository
+
+    async with _require_plugin_manager(http_request).database.transaction() as connection:
+        target = await SourceCollectionRepository().target(connection, scope_id, target_id)
+    if target is None:
+        raise BaseValueNotFoundError("source_target", target_id)
+    if target.runner == SERVER_RUNNER:
+        await _require_server_admin(http_request, operation)
+    return target
+
+
+async def update_source_target(
+    scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
+    target_id: Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[0-9a-f]{1,64}$")],
+    request: SourceTargetUpdateRequest,
+    http_request: Request,
+) -> SourceTarget:
+    from powercontext.builtin.persistence.source_collection import SourceCollectionRepository
+
+    target = await _managed_target(http_request, scope_id, target_id, PC_SOURCE_TARGET_SET_ENABLED.operation_id)
+    manager = _require_plugin_manager(http_request)
+    if request.parameters is not None or request.enabled:
+        # New parameters and enabling give the runner work, like a new target; disabling does not.
+        await _runner_assigner(http_request, target.runner, PC_SOURCE_TARGET_SET_ENABLED.operation_id)
+    if (
+        request.parameters is not None
+        and _target_key(manager, target.capability, request.parameters) != target.target_key
+    ):
+        # A checkpoint always belongs to one external object; collect another one with a new target.
+        raise PluginCallError(422, "identity_immutable", "Identity parameters of a target cannot change.")
+    async with manager.database.transaction() as connection:
+        updated = await SourceCollectionRepository().update_target(
+            connection, target, parameters=request.parameters, enabled=request.enabled, actor=_caller_id()
+        )
+    return _source_target_response(updated)
+
+
+async def delete_source_target(
+    scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
+    target_id: Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[0-9a-f]{1,64}$")],
+    http_request: Request,
+) -> Response:
+    from powercontext.builtin.persistence.source_collection import SourceCollectionRepository
+
+    target = await _managed_target(http_request, scope_id, target_id, PC_SOURCE_TARGET_DELETE.operation_id)
+    async with _require_plugin_manager(http_request).database.transaction() as connection:
+        await SourceCollectionRepository().delete_target(connection, target)
+    return Response(status_code=204)
+
+
+async def transfer_source_target(
+    scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
+    target_id: Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[0-9a-f]{1,64}$")],
+    request: SourceTargetTransferRequest,
+    http_request: Request,
+) -> SourceTarget:
+    from powercontext.builtin.persistence.source_collection import SERVER_RUNNER, SourceCollectionRepository
+
+    operation = PC_SOURCE_TARGET_TRANSFER.operation_id
+    # Moving a target away from the Server's runner needs what changing it there needs.
+    target = await _managed_target(http_request, scope_id, target_id, operation)
+    manager = _require_plugin_manager(http_request)
+    # Transferring a target is adding it to the destination runner.
+    owner = await _runner_assigner(http_request, request.runner, operation)
+    async with manager.database.transaction() as connection:
+        transferred = await SourceCollectionRepository().transfer_target(
+            connection,
+            target,
+            request.runner,
+            reset_checkpoint=bool(request.reset_checkpoint),
+            actor=_caller_id(),
+            owner=owner,
+        )
+    if request.runner == SERVER_RUNNER:
+        await manager.request_collection(transferred.capability, scope_id)
+    return _source_target_response(transferred)
 
 
 async def flush_memory(
@@ -2809,44 +4682,10 @@ async def flush_memory(
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
 ) -> FlushMemoryResponse:
-    memory = application.memory.for_scope(request.scope_id)
-    access = access_control_for_mode(
-        http_request.app.state.access_control,
-        mode=http_request.app.state.access_mode,
+    result = await _scoped_atomic_memory(application, request.scope_id).flush(
+        context=_atomic_execution_context(http_request, FLUSH_MEMORY.operation_id),
     )
-    principal = _require_principal() if access is not None else None
-    if access is not None:
-        current = await memory.list(include_inactive=True)
-        await access.require_all(
-            principal,
-            tuple(
-                (AccessAction.ARTIFACT_WRITE, _memory_entry_resource(request.scope_id, entry))
-                for entry in current.entries
-            ),
-            context=_access_audit_context(FLUSH_MEMORY.operation_id),
-        )
-    result = await memory.flush()
-    if access is not None and result.memory_ref is not None:
-        current = await memory.list(include_inactive=True)
-        for entry in current.entries:
-            resource = _memory_entry_resource(request.scope_id, entry)
-            if await access.artifact_owner(resource) is None:
-                await access.establish_artifact_owner(
-                    resource,
-                    cast(PrincipalRef, principal),
-                    idempotency_key=f"memory-owner:{request.scope_id}:{entry.entry.entry_id}",
-                    context=_access_audit_context(FLUSH_MEMORY.operation_id),
-                )
     return mapping.flush_response(result)
-
-
-def _memory_entry_resource(scope_id: str, entry: MemoryEntryRecord) -> ResourceRef:
-    return ResourceRef.artifact(
-        scope_id,
-        family="memory",
-        artifact_id=entry.memory_ref.artifact_id,
-        selector=MemoryEntrySelector(entry_id=entry.entry.entry_id),
-    )
 
 
 async def remember_memory(
@@ -2854,37 +4693,201 @@ async def remember_memory(
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
 ) -> MemoryMutationResponse:
-    result = await application.memory.for_scope(request.scope_id).remember(mapping.remember_request(request))
-    if result.entry is not None:
-        await _establish_created_owner(
-            http_request,
-            ResourceRef.artifact(
-                request.scope_id,
-                family="memory",
-                artifact_id=result.memory_ref.artifact_id,
-                selector=MemoryEntrySelector(entry_id=result.entry.entry.entry_id),
-            ),
-            idempotency_key=f"memory-owner:{request.scope_id}:{result.entry.entry.entry_id}",
-            operation=REMEMBER_MEMORY.operation_id,
-        )
+    if request.expected_revision is not None:
+        raise BaseOperationNotSupportedError("artifact_family", "memory", "collection revision precondition")
+    result = await _scoped_atomic_memory(application, request.scope_id).create(
+        (AtomicMemoryContent(kind=request.kind, text=request.text, description=request.description),),
+        context=_atomic_execution_context(http_request, REMEMBER_MEMORY.operation_id),
+    )
     return mapping.mutation_response(result)
 
 
 async def search_memory(
     request: SearchMemoryRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
+    http_request: Request,
 ) -> SearchMemoryResponse:
-    result = await application.memory.for_scope(request.scope_id).search(mapping.search_request(request))
+    if request.tag_filter is not None:
+        _require_tag_admission(
+            http_request, len(request.tag_filter.tags), write=False, location=("body", "tag_filter", "tags")
+        )
+    result = await _scoped_atomic_memory(application, request.scope_id).search(
+        request.query,
+        mode="text" if request.mode.value == "fts" else request.mode.value,
+        limit=request.limit,
+        tag_filter=None
+        if request.tag_filter is None
+        else RuntimeTagFilter.model_validate_json(request.tag_filter.model_dump_json()),
+        context=_atomic_execution_context(http_request, SEARCH_MEMORY.operation_id),
+    )
     return mapping.search_response(result)
+
+
+async def query_code(
+    scope_id: Annotated[str, Path(min_length=1, max_length=256, pattern=r".*\S.*")],
+    request: CodeQueryRequest,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+) -> CodeQueryResponse:
+    try:
+        query = RuntimeCodeQueryRequest.model_validate_json(request.model_dump_json(exclude_unset=True))
+    except ValueError as error:
+        raise CodeError("invalid_code_request", status=422) from error
+    result = await application.code.for_scope(scope_id).query(query)
+    return CodeQueryResponse.model_validate_json(result.model_dump_json(by_alias=True))
 
 
 async def prepare_context(
     request: PrepareContextRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
-) -> PreparedContext:
-    prepared_request = mapping.prepare_context_request(request)
+) -> PrepareContextResult:
+    prepared_request = await _with_plugin_sections(
+        http_request, request.scope_id, mapping.prepare_context_request(request)
+    )
     scoped = application.context.for_scope(request.scope_id)
+    reuse_arguments = {"binding_identity": _context_binding_identity()} if request.include_reuse else {}
+    from powercontext.server.context_diagnostics import diagnostic_sink
+
+    sink = diagnostic_sink(application)
+    if sink is not None:
+        reuse_arguments["diagnostic_sink"] = sink
+    access = access_control_for_mode(
+        http_request.app.state.access_control,
+        mode=http_request.app.state.access_mode,
+    )
+    if access is None:
+        result = await scoped.prepare(prepared_request, **reuse_arguments)
+    else:
+
+        async def authorize_scopes(scope_ids: tuple[str, ...]) -> None:
+            await access.require_all(
+                _require_principal(),
+                tuple((AccessAction.SCOPE_READ, ResourceRef.scope(scope_id)) for scope_id in scope_ids),
+                context=_access_audit_context(PREPARE_CONTEXT.operation_id),
+            )
+
+        result = await scoped.prepare(
+            prepared_request,
+            authorize_scopes=authorize_scopes,
+            atomic_context=_atomic_execution_context(http_request, PREPARE_CONTEXT.operation_id),
+            **reuse_arguments,
+        )
+    return mapping.prepare_context_result_response(result)
+
+
+async def _with_plugin_sections(http_request: Request, scope_id: str, request: Any) -> Any:
+    """Fill each plugin section with the plugin's search hits before the Runtime assembles context."""
+
+    assembly = request.assembly
+    if assembly is None or all(section.family in BUILTIN_CONTEXT_FAMILIES for section in assembly.sections):
+        return request
+    sections = []
+    for section in assembly.sections:
+        if section.family in BUILTIN_CONTEXT_FAMILIES:
+            sections.append(section)
+            continue
+        found = _plugin_family_host(http_request, section.family)
+        if found is None:
+            raise InvalidBaseAccessRequestError(
+                "assembly.sections.family", "must be a built-in or loaded plugin family"
+            )
+        manifest, host = found
+        search = {**(section.search or {}), "query": request.query, "limit": section.limit}
+        try:
+            result = await _call_plugin_host(
+                http_request,
+                host,
+                "search_artifacts",
+                scope_id=scope_id,
+                payload={"search": search, "max_bytes": request.max_bytes},
+                timeout=manifest.spec.change_timeout_seconds,
+                operation=PREPARE_CONTEXT.operation_id,
+            )
+        except PluginCallError as error:
+            if error.status < 500:
+                raise
+            # An unavailable plugin leaves its section empty; the receipt records the failed search.
+            log_safely(
+                logger,
+                logging.INFO,
+                "Plugin context unavailable",
+                extra={"event": "context.plugin.unavailable", "reason": error.code},
+            )
+            sections.append(section.model_copy(update={"search_failed": True}))
+            continue
+        hits = tuple(
+            ContextPluginHit(artifact=ArtifactRef.model_validate(hit["ref"]), text=hit["text"])
+            for hit in result["hits"][: section.limit]
+        )
+        sections.append(section.model_copy(update={"hits": hits}))
+    return request.model_copy(update={"assembly": assembly.model_copy(update={"sections": tuple(sections)})})
+
+
+async def check_context(
+    request: CheckContextRequest,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+    http_request: Request,
+    x_powercontext_resolve_target: Annotated[bool, Header()] = False,
+) -> ContextCheckResult:
+    value = request.root
+    checked_request = CHECK_CONTEXT_REQUEST.validate_json(value.model_dump_json(by_alias=True, exclude={"scope_id"}))
+    scoped = application.context.for_scope(value.scope_id)
+    access = access_control_for_mode(http_request.app.state.access_control, mode=http_request.app.state.access_mode)
+
+    # An endpoint is privileged deployment metadata, not a scope.read response. UDS is not authentication.
+    if x_powercontext_resolve_target:
+        principal = _require_principal()
+        if principal.type != "service" or access is None or value.phase != "before_send":
+            raise AccessDeniedError
+        await access.require(
+            principal,
+            AccessAction.GATEWAY_INVOKE,
+            ResourceRef.scope(value.scope_id),
+            context=_access_audit_context(CHECK_CONTEXT.operation_id),
+        )
+
+    async def authorize_scopes(scope_ids: tuple[str, ...]) -> None:
+        if access is not None:
+            await access.require_all(
+                _require_principal(),
+                tuple((AccessAction.SCOPE_READ, ResourceRef.scope(scope_id)) for scope_id in scope_ids),
+                context=_access_audit_context(CHECK_CONTEXT.operation_id),
+            )
+
+    result = await scoped.check(
+        checked_request,
+        binding_identity=_context_binding_identity(),
+        resolve_target=x_powercontext_resolve_target,
+        atomic_context=_atomic_execution_context(http_request, CHECK_CONTEXT.operation_id),
+        authorize_scopes=authorize_scopes,
+    )
+    return ContextCheckResult.model_validate_json(result.model_dump_json(by_alias=True, exclude_none=True))
+
+
+def _context_binding_identity() -> str:
+    """Partition short-lived bindings using current trusted authentication only."""
+    authentication = current_authentication()
+    principal = current_principal()
+    facts = {
+        "subject": None if principal is None else (principal.type, principal.id),
+        "actor": (
+            None
+            if authentication is None or authentication.actor is None
+            else (authentication.actor.type, authentication.actor.id)
+        ),
+        "groups": [] if authentication is None else sorted(group.id for group in authentication.subject_groups),
+        "credential_id": None if authentication is None else authentication.credential_id,
+    }
+    return sha256(json.dumps(facts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+async def prepare_bootstrap_context(
+    request: BootstrapContextRequest,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+    http_request: Request,
+) -> BootstrapContext:
+    prepared_request = mapping.bootstrap_context_request(request)
+    scoped = application.bootstrap.for_scope(request.scope_id)
     access = access_control_for_mode(
         http_request.app.state.access_control,
         mode=http_request.app.state.access_mode,
@@ -2897,13 +4900,21 @@ async def prepare_context(
             await access.require_all(
                 _require_principal(),
                 tuple((AccessAction.SCOPE_READ, ResourceRef.scope(scope_id)) for scope_id in scope_ids),
-                context=_access_audit_context(PREPARE_CONTEXT.operation_id),
+                context=_access_audit_context(PREPARE_BOOTSTRAP_CONTEXT.operation_id),
             )
-            for scope_id in scope_ids[1:]:
-                await require_scope_content_ready(http_request, scope_id)
 
         result = await scoped.prepare(prepared_request, authorize_scopes=authorize_scopes)
-    return mapping.prepared_context_response(result)
+    return mapping.bootstrap_context_response(result)
+
+
+async def record_bootstrap_delivery(
+    request: RecordBootstrapDeliveryRequest,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+) -> BootstrapDeliveryReceipt:
+    result = await application.bootstrap.for_scope(request.scope_id).record_delivery(
+        mapping.record_bootstrap_delivery_request(request)
+    )
+    return mapping.bootstrap_delivery_response(result)
 
 
 async def create_work_contract(
@@ -3024,10 +5035,32 @@ async def commit_handoff(
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
 ) -> CommittedHandoff:
+    access = _transactional_owner_access(http_request)
+    principal = _require_principal() if access is not None else None
+    context = _access_audit_context(COMMIT_HANDOFF.operation_id)
+    committed = False
+
+    async def on_commit(connection, artifact):
+        nonlocal committed
+        if access is None:
+            return
+        if principal is None:
+            raise AccessIdentityRequiredError
+        if artifact.revision == 1:
+            await owner_write_access(access, connection).establish_artifact_owner(
+                ResourceRef.artifact(request.scope_id, family="handoff", artifact_id=artifact.artifact_id),
+                principal,
+                idempotency_key=bounded_idempotency_key("handoff-owner", request.scope_id, artifact.artifact_id),
+                context=context,
+            )
+        committed = True
+
     result = await application.handoff.for_scope(request.scope_id).commit(
-        mapping.runtime_prepared_handoff(request.handoff)
+        mapping.runtime_prepared_handoff(request.handoff),
+        **({"on_commit": on_commit} if access is not None else {}),
     )
-    if result.revision == 1:
+    await flush_owner_writes()
+    if access is None and result.revision == 1:
         await _establish_created_owner(
             http_request,
             ResourceRef.artifact(
@@ -3035,9 +5068,14 @@ async def commit_handoff(
                 family="handoff",
                 artifact_id=result.artifact_id,
             ),
-            idempotency_key=f"handoff-owner:{request.scope_id}:{result.artifact_id}",
+            idempotency_key=bounded_idempotency_key("handoff-owner", request.scope_id, result.artifact_id),
             operation=COMMIT_HANDOFF.operation_id,
         )
+    elif access is not None and not committed:
+        resource = ResourceRef.artifact(request.scope_id, family="handoff", artifact_id=result.artifact_id)
+        await flush_owner_writes(artifact=resource)
+        if await access.artifact_owner(resource) is None:
+            raise AccessUnavailableError("artifact_owner_pending")
     return mapping.committed_handoff_response(result)
 
 
@@ -3064,17 +5102,47 @@ async def continue_handoff(
     return mapping.handoff_resolution_response(result)
 
 
+async def prepare_handoff_hint(
+    request: PrepareHandoffHintRequest,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+) -> PreparedContext:
+    try:
+        action = PrepareHandoffHint(
+            selection=request.selection.value,
+            prepared=None if request.prepared is None else mapping.runtime_prepared_handoff(request.prepared),
+            revision=None if request.revision is None else mapping.runtime_artifact_reference(request.revision),
+            max_bytes=request.max_bytes,
+        )
+    except ValueError as error:
+        raise InvalidRuntimeRequestError("handoff-hint") from error
+    result = await application.handoff.for_scope(request.scope_id).hint(action)
+    return mapping.prepared_context_response(result)
+
+
+async def get_memory_capacity(
+    request: GetMemoryCapacityRequest,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+) -> MemoryCapacity:
+    raise BaseOperationNotSupportedError("artifact_family", "memory", "collection capacity")
+
+
 async def list_memory_entries(
     request: ListMemoryEntriesRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
+    http_request: Request,
 ) -> ListMemoryEntriesResponse:
-    result = await application.memory.for_scope(request.scope_id).list(
-        include_inactive=request.include_inactive,
-        **(
-            {}
-            if request.tag_filter is None
-            else {"tag_filter": RuntimeTagFilter.model_validate_json(request.tag_filter.model_dump_json())}
-        ),
+    if request.tag_filter is not None:
+        _require_tag_admission(
+            http_request, len(request.tag_filter.tags), write=False, location=("body", "tag_filter", "tags")
+        )
+    result = await _scoped_atomic_memory(application, request.scope_id).list(
+        states=("active", "forgotten", "merged", "retired") if request.include_inactive else ("active",),
+        limit=request.limit,
+        cursor=request.cursor,
+        tag_filter=None
+        if request.tag_filter is None
+        else RuntimeTagFilter.model_validate_json(request.tag_filter.model_dump_json()),
+        context=_atomic_execution_context(http_request, LIST_MEMORY_ENTRIES.operation_id),
     )
     return mapping.entries_response(result)
 
@@ -3082,37 +5150,84 @@ async def list_memory_entries(
 async def get_memory_entry(
     request: GetMemoryEntryRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
-) -> MemoryEntry:
-    result = await application.memory.for_scope(request.scope_id).get(mapping.get_request(request))
-    return mapping.memory_entry(result)
+    http_request: Request,
+) -> GetMemoryEntryResponse:
+    if request.target is None:
+        raise BaseOperationNotSupportedError("artifact_family", "memory", "citation read")
+    artifact_id = legacy_entry_artifact_id(
+        request.scope_id, request.target.root.artifact_id, request.target.root.entry_id
+    )
+    result = await _scoped_atomic_memory(application, request.scope_id).get(
+        artifact_id,
+        context=_atomic_execution_context(http_request, GET_MEMORY_ENTRY.operation_id),
+    )
+    return GetMemoryEntryResponse(root=atomic_record_response(result))
 
 
 async def revise_memory_entry(
     request: ReviseMemoryEntryRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
 ) -> MemoryMutationResponse:
-    result = await application.memory.for_scope(request.scope_id).revise(mapping.revise_request(request))
-    return mapping.mutation_response(result)
+    raise BaseOperationNotSupportedError("artifact_family", "memory", "citation revise")
 
 
 async def retire_memory_entry(
     request: RetireMemoryEntryRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
 ) -> MemoryMutationResponse:
-    result = await application.memory.for_scope(request.scope_id).retire(mapping.retire_request(request))
-    return mapping.mutation_response(result)
+    raise BaseOperationNotSupportedError("artifact_family", "memory", "citation retire")
 
 
 async def list_memory_changes(
     request: ListMemoryChangesRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
 ) -> ListMemoryChangesResponse:
-    result = await application.memory.for_scope(request.scope_id).changes(since_revision=request.since_revision)
-    return mapping.changes_response(result)
+    raise BaseOperationNotSupportedError("artifact_family", "memory", "continuous collection changes")
+
+
+def _scoped_atomic_memory(application: ServerApplication, scope_id: str):
+    if application.atomic_memory is None:
+        raise BaseOperationNotSupportedError("artifact_family", "atomic-memory", "runtime application")
+    return application.atomic_memory.for_scope(scope_id)
+
+
+def _atomic_execution_context(request: Request, operation: str) -> ArtifactSearchExecutionContext | None:
+    application = _require_application(request)
+    access = access_control_for_mode(request.app.state.access_control, mode=request.app.state.access_mode)
+    if access is None:
+        if getattr(application, "atomic_memory", None) is None:
+            raise BaseOperationNotSupportedError("artifact_family", "atomic-memory", "runtime application")
+        return None
+    return ArtifactSearchExecutionContext(
+        principal=_require_principal(), access=access, audit=_access_audit_context(operation)
+    )
+
+
+def _atomic_memory_domain_access(payload: Mapping[str, Any], _deployment_id: str):
+    # Dynamic impact and read filtering are authorized by the domain service.
+    return ()
+
+
+def _artifact_merge_domain_access(payload: Mapping[str, Any], _deployment_id: str):
+    # Every input, result and restored group is authorized by the shared merge service.
+    return ()
+
+
+def _atomic_memory_state_access(payload: Mapping[str, Any], _deployment_id: str):
+    return (
+        (
+            AccessAction.ARTIFACT_READ,
+            ResourceRef.artifact(
+                _nested_request_value(payload, "scope_id"),
+                family="atomic-memory",
+                artifact_id=_nested_request_value(payload, "artifact_id"),
+            ),
+        ),
+    )
 
 
 def _bind_evidence_access(
-    application: ServerApplication | None,
+    application: ServerApplication | BuiltinRuntime | None,
     access: AccessControlService | None,
     mode: str,
 ) -> None:
@@ -3128,12 +5243,14 @@ def _dream_principal(request: Request) -> str:
 
 
 async def create_dream_run(
-    scope_id: str,
+    scope_id: _ScopePathId,
     request: CreateDreamRunRequest,
     response: Response,
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
 ) -> DreamRun:
+    if request.operation.value not in LEGACY_DREAM_OPERATIONS:
+        require_extended_dream(http_request)
     result = await application.dream.for_scope(scope_id, principal_id=_dream_principal(http_request)).create(
         RuntimeCreateDreamRunRequest.model_validate_json(request.model_dump_json(exclude_unset=True)),
     )
@@ -3142,8 +5259,8 @@ async def create_dream_run(
 
 
 async def get_dream_run(
-    scope_id: str,
-    run_id: str,
+    scope_id: _ScopePathId,
+    run_id: Annotated[str, Path(min_length=1, max_length=64)],
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
 ) -> DreamRun:
@@ -3154,11 +5271,13 @@ async def get_dream_run(
 
 
 def _list_dreams_query(
+    http_request: Request,
     status: str | None = None,
     operation: str | None = None,
     cursor: str | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> ListDreamRunsRequest:
+    _require_strict_query(http_request, {"status", "operation", "cursor", "limit"})
     return ListDreamRunsRequest.model_validate({
         "status": status,
         "operation": operation,
@@ -3167,8 +5286,29 @@ def _list_dreams_query(
     })
 
 
+async def get_artifact_processing_status(
+    scope_id: _ScopePathId,
+    family: Annotated[str, Query(min_length=1, max_length=128)],
+    application: Annotated[ServerApplication, Depends(_require_application)],
+    http_request: Request,
+) -> ArtifactProcessingStatusResponse | JSONResponse:
+    from powercontext.builtin.runtime.atomic_memory import deferred_decision_audit
+
+    _require_strict_query(http_request, {"family"})
+    if not isinstance(application, BuiltinRuntime):
+        return _error_response(
+            503,
+            code="processing_status_unavailable",
+            message="This application does not provide passive processing inspection.",
+        )
+    context = _artifact_execution_context(http_request, GET_ARTIFACT_PROCESSING_STATUS.operation_id)
+    async with deferred_decision_audit(context):
+        result = await ProcessingStatusApplication(application).for_scope(scope_id).status(family, context=context)
+    return processing_status_response(result)
+
+
 async def list_dream_runs(
-    scope_id: str,
+    scope_id: _ScopePathId,
     request: Annotated[ListDreamRunsRequest, Depends(_list_dreams_query)],
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
@@ -3183,9 +5323,10 @@ async def propose_experience(
     request: ProposeExperienceRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
-) -> ArtifactCandidate:
+) -> Candidate:
     result = await application.experience.for_scope(request.scope_id).propose(
-        mapping.propose_experience_request(request)
+        mapping.propose_experience_request(request),
+        **_candidate_owner_commit(http_request, request.scope_id),
     )
     await _attest_candidate_owner(
         http_request,
@@ -3203,7 +5344,8 @@ async def generate_experience(
     http_request: Request,
 ) -> GeneratedCandidateResponse:
     result = await application.experience.for_scope(request.scope_id).generate(
-        mapping.generate_experience_request(request)
+        mapping.generate_experience_request(request),
+        **_candidate_owner_commit(http_request, request.scope_id),
     )
     if result.candidate is not None:
         await _attest_candidate_owner(
@@ -3231,8 +5373,10 @@ async def propose_skill(
     request: ProposeSkillRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
-) -> ArtifactCandidate:
-    result = await application.skill.for_scope(request.scope_id).propose(mapping.propose_skill_request(request))
+) -> Candidate:
+    result = await application.skill.for_scope(request.scope_id).propose(
+        mapping.propose_skill_request(request), **_candidate_owner_commit(http_request, request.scope_id)
+    )
     await _attest_candidate_owner(
         http_request,
         scope_id=request.scope_id,
@@ -3248,7 +5392,9 @@ async def generate_skill(
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
 ) -> GeneratedCandidateResponse:
-    result = await application.skill.for_scope(request.scope_id).generate(mapping.generate_skill_request(request))
+    result = await application.skill.for_scope(request.scope_id).generate(
+        mapping.generate_skill_request(request), **_candidate_owner_commit(http_request, request.scope_id)
+    )
     if result.candidate is not None:
         await _attest_candidate_owner(
             http_request,
@@ -3276,29 +5422,12 @@ async def list_managed_skills(
     application: Annotated[ServerApplication, Depends(_require_application)],
 ) -> ListManagedSkillsResponse:
     scoped = application.skill.for_scope(request.scope_id)
-    values: list[tuple[Skill, ArtifactGovernance]] = []
-    query = "" if request.query is None else request.query.strip()
-    if query:
-        for hit in await scoped.search(query, request.limit):
-            skill = await scoped.get(RuntimeGetSkillRequest(artifact=hit.artifact_ref))
-            values.append((skill, await scoped.governance(skill.artifact_id)))
-    else:
-        values.extend(await scoped.list(include_deprecated=request.include_deprecated, limit=request.limit))
-    if query and request.include_deprecated:
-        seen = {skill.artifact_id for skill, _governance in values}
-        for skill, governance in await scoped.list(include_deprecated=True, limit=request.limit):
-            search_text = "\n".join((
-                skill.content.name,
-                skill.content.description,
-                skill.content.instructions,
-                *skill.content.metadata.values(),
-            ))
-            if (
-                governance.lifecycle_state is ArtifactLifecycleState.DEPRECATED
-                and skill.artifact_id not in seen
-                and query.casefold() in search_text.casefold()
-            ):
-                values.append((skill, governance))
+    search = getattr(scoped, "search_library", partial(search_skill_library, scoped))
+    values = await search(
+        "" if request.query is None else request.query,
+        request.limit,
+        include_deprecated=request.include_deprecated,
+    )
     return ListManagedSkillsResponse(
         skills=[mapping.managed_skill_library_entry(skill, governance) for skill, governance in values[: request.limit]]
     )
@@ -3344,7 +5473,7 @@ async def propose_skill_package(
     request: ProposeSkillPackageRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
-) -> ArtifactCandidate:
+) -> Candidate:
     try:
         archive_bytes = base64.b64decode(request.archive_base64, validate=True)
     except (binascii.Error, ValueError) as error:
@@ -3354,6 +5483,7 @@ async def propose_skill_package(
             archive_bytes,
             request.reason,
             None if request.target is None else mapping.runtime_artifact_reference(request.target),
+            **_candidate_owner_commit(http_request, request.scope_id),
         )
     except ValueError as error:
         raise InvalidRuntimeRequestError("skill-package") from error
@@ -3602,6 +5732,20 @@ def _remote_skill_publication(publication: SkillPublication) -> RemoteSkillPubli
     })
 
 
+async def _authenticate_remote_skill_request(request: Request) -> Response | None:
+    try:
+        _require_secure_remote_transport(request)
+        if request.scope["path"] == ENROLL_REMOTE_SKILL_TARGET.path:
+            # The one-time enrollment code is in the size-limited JSON body.
+            return None
+        # The Receiver operation checks the credential again within its transaction.
+        credential = _target_credential(request)
+        await _require_application(request).remote_skills.authenticate_target(credential)
+    except (_RuntimeNotReadyError, PowerContextError, PersistenceError) as error:
+        return _application_error_response(error)
+    return None
+
+
 def _target_credential(request: Request) -> str:
     authorization = request.headers.get("authorization")
     if authorization is None:
@@ -3674,12 +5818,9 @@ async def _validate_shareable_resource(application: ServerApplication | None, re
         await application.handoff.for_scope(resource.scope_id).revision(artifact)
         return
     if profile.family == "memory":
-        selector = resource.selector
-        if selector is None:
-            raise AccessInvalidRequestError("memory-entry-selector")
-        memory = await application.records.for_scope(resource.scope_id).get_artifact("memory", identity.artifact_id)
-        if selector.entry_id not in _memory_manifest_entry_ids(memory):
-            raise MemoryEntryNotFoundError(selector.entry_id)
+        raise BaseOperationNotSupportedError("artifact_family", "memory", "collection share target")
+    if profile.family == "atomic-memory":
+        await application.records.for_scope(resource.scope_id).get_artifact("atomic-memory", identity.artifact_id)
         return
     if profile.family in {"experience", "skill", "profile"}:
         await _validate_shareable_managed_artifact(
@@ -3732,7 +5873,10 @@ async def _establish_base_artifact_owners(
     application: ServerApplication,
     result: RuntimeArtifactCreated,
 ) -> None:
-    if result.family == "topic-memory":
+    if _transactional_owner_access(request) is not None:
+        await flush_owner_writes()
+        return
+    if result.family in {"topic-memory", "atomic-memory"}:
         return
     if access_control_for_mode(request.app.state.access_control, mode=request.app.state.access_mode) is None:
         return
@@ -3804,6 +5948,9 @@ async def _attest_candidate_owner(
     family: str,
     target: ArtifactRef | None,
 ) -> None:
+    if _transactional_owner_access(request) is not None:
+        await flush_owner_writes()
+        return
     access = access_control_for_mode(
         request.app.state.access_control,
         mode=request.app.state.access_mode,
@@ -3825,8 +5972,66 @@ async def _attest_candidate_owner(
         family=family,
         proposed_owner=_require_principal(),
         target=logical_target,
-        idempotency_key=f"candidate-owner:{scope_id}:{candidate_id}",
+        idempotency_key=bounded_idempotency_key("candidate-owner", scope_id, candidate_id),
     )
+
+
+def _transactional_owner_access(request: Request) -> AccessControlService | None:
+    access = access_control_for_mode(request.app.state.access_control, mode=request.app.state.access_mode)
+    runtime = request.app.state.application
+    if (
+        access is not None
+        and isinstance(runtime, BuiltinRuntime)
+        and runtime.owner_write_database is not None
+        and (
+            access.supports_write_transaction(runtime.owner_write_database.engine)
+            or owner_recovery_available(access, runtime.owner_write_database)
+        )
+    ):
+        return access
+    return None
+
+
+def _artifact_owner_commit(request: Request, scope_id: str, family: str) -> dict[str, Any]:
+    access = _transactional_owner_access(request)
+    if access is None or family in {"atomic-memory", "topic-memory"}:
+        return {}
+    principal = _require_principal()
+    context = _access_audit_context(CREATE_ARTIFACT.operation_id)
+
+    async def on_commit(connection, artifact):
+        resource = ResourceRef.artifact(scope_id, family=family, artifact_id=artifact.artifact_id)
+        await owner_write_access(access, connection).establish_artifact_owner(
+            resource, principal, idempotency_key=_base_owner_idempotency_key(resource), context=context
+        )
+
+    return {"on_commit": on_commit}
+
+
+def _candidate_owner_commit(request: Request, scope_id: str) -> dict[str, Any]:
+    access = _transactional_owner_access(request)
+    if access is None:
+        return {}
+    principal = _require_principal()
+
+    async def on_commit(connection, candidate):
+        target = candidate.target
+        await owner_write_access(access, connection).attest_candidate_owner(
+            scope_id=scope_id,
+            candidate_id=candidate.candidate_id,
+            family=candidate.family,
+            proposed_owner=principal,
+            target=None
+            if target is None
+            else ResourceRef.artifact(
+                scope_id,
+                family=target.family,
+                artifact_id=target.artifact_id,
+            ),
+            idempotency_key=bounded_idempotency_key("candidate-owner", scope_id, candidate.candidate_id),
+        )
+
+    return {"on_commit": on_commit}
 
 
 async def scan_external_skills(
@@ -3863,7 +6068,8 @@ async def import_external_skill(
     http_request: Request,
 ) -> GeneratedCandidateResponse:
     result = await application.external_skills.for_scope(request.scope_id).import_managed(
-        mapping.import_external_skill_request(request)
+        mapping.import_external_skill_request(request),
+        **_candidate_owner_commit(http_request, request.scope_id),
     )
     if result.candidate is not None:
         await _attest_candidate_owner(
@@ -3880,64 +6086,98 @@ async def import_external_skill(
 
 
 async def _candidate_response(
-    request: Request, scope_id: str, candidate: RuntimeArtifactCandidate[Any]
-) -> ArtifactCandidate:
-    response = mapping.candidate_response(candidate)
+    request: Request, scope_id: str, candidate: RuntimeCandidate[Any] | RuntimeTagCandidate
+) -> Candidate:
+    return (await _candidate_responses(request, scope_id, (candidate,)))[0]
+
+
+async def _candidate_responses(request, scope_id, candidates):
+    responses = [mapping.candidate_response(candidate) for candidate in candidates]
     access = access_control_for_mode(request.app.state.access_control, mode=request.app.state.access_mode)
-    if access is None:
-        return response
+    artifact_candidates = [candidate for candidate in candidates if candidate.candidate_kind == "artifact"]
+    if access is None or not artifact_candidates:
+        return responses
+    principal = _require_principal()
     decision = await access.check(
-        _require_principal(),
+        principal,
         AccessAction.SCOPE_REVIEW,
         ResourceRef.scope(scope_id),
         context=_access_audit_context("candidate_permissions"),
     )
-    pending = candidate.status.value == "pending"
-    attestation = (
-        await access.candidate_owner(scope_id, candidate.candidate_id)
+    owners = (
+        await access.candidate_owners(scope_id, tuple(candidate.candidate_id for candidate in artifact_candidates))
         if decision.allowed and access.provider_capabilities.relationship_management
-        else None
+        else {}
     )
-    response.permissions = CandidatePermissions(
-        can_revise=pending
-        and decision.allowed
-        and attestation is not None
-        and attestation.proposed_owner == _require_principal(),
-        can_approve=pending and decision.allowed and attestation is not None,
-        can_reject=pending and decision.allowed,
-    )
-    return response
+    for candidate, response in zip(candidates, responses, strict=True):
+        if candidate.candidate_kind == "tag":
+            continue
+        pending = candidate.status.value == "pending"
+        owner = owners.get(candidate.candidate_id)
+        response.permissions = CandidatePermissions(
+            can_revise=pending and decision.allowed and owner is not None and owner.proposed_owner == principal,
+            can_approve=pending and decision.allowed and owner is not None,
+            can_reject=pending and decision.allowed,
+        )
+    return responses
 
 
-async def list_artifact_candidates(
-    request: ListArtifactCandidatesRequest,
+async def _require_catalog_target_write(request: Request, scope_id: str, candidate: Any) -> None:
+    access = access_control_for_mode(request.app.state.access_control, mode=request.app.state.access_mode)
+    if access is None:
+        return
+    target = candidate.proposal.target
+    payload = {"scope_id": scope_id, **target.model_dump(mode="json")}
+    checks = (
+        _path_memory_entry_write_access(payload, access.deployment_id)
+        if target.type == "memory_entry"
+        else _path_artifact_tags_write_access(payload, access.deployment_id)
+    )
+    await access.require_all(_require_principal(), checks, context=_access_audit_context("review_catalog_change"))
+
+
+async def list_candidates(
+    request: ListCandidatesRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
-) -> ArtifactCandidatePage:
+) -> CandidatePage:
     result = await application.review.for_scope(request.scope_id).list(mapping.list_candidates_request(request))
-    response = mapping.candidate_page_response(result)
-    response.candidates = [
-        await _candidate_response(http_request, request.scope_id, value) for value in result.candidates
-    ]
+    response = CandidatePage(candidates=[], next_cursor=result.next_cursor)
+    response.candidates = await _candidate_responses(http_request, request.scope_id, result.candidates)
     return response
 
 
-async def get_artifact_candidate(
-    request: GetArtifactCandidateRequest,
+async def get_candidate(
+    request: GetCandidateRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
-) -> ArtifactCandidate:
+) -> Candidate:
     result = await application.review.for_scope(request.scope_id).get(mapping.get_candidate_request(request))
-    await _require_candidate_artifact_owner(http_request, request.scope_id, result)
     return await _candidate_response(http_request, request.scope_id, result)
 
 
-async def approve_artifact_candidate(
-    request: ApproveArtifactCandidateRequest,
+async def get_candidate_history(
+    request: GetCandidateRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
-) -> ArtifactCandidate:
+) -> CandidateHistory:
+    service = application.review.for_scope(request.scope_id)
+    versions = await service.history(mapping.get_candidate_request(request))
+    return CandidateHistory(versions=[mapping.candidate_response(item) for item in versions])
+
+
+async def approve_candidate(
+    request: ApproveCandidateRequest,
+    application: Annotated[ServerApplication, Depends(_require_application)],
+    http_request: Request,
+) -> Candidate:
     review = application.review.for_scope(request.scope_id)
+    current = await review.get(RuntimeGetCandidateRequest(candidate_id=request.candidate_id))
+    if current.candidate_kind == "tag":
+        await _require_catalog_target_write(http_request, request.scope_id, current)
+        result = await review.approve(mapping.approve_candidate_request(request))
+        return mapping.candidate_response(result)
+    await _require_candidate_target_write(http_request, request.scope_id, current)
     access = access_control_for_mode(
         http_request.app.state.access_control,
         mode=http_request.app.state.access_mode,
@@ -3948,7 +6188,7 @@ async def approve_artifact_candidate(
     try:
         result = await review.approve(mapping.approve_candidate_request(request))
     except CandidateTerminalError:
-        current = await review.get(RuntimeGetArtifactCandidateRequest(candidate_id=request.candidate_id))
+        current = await review.get(RuntimeGetCandidateRequest(candidate_id=request.candidate_id))
         if current.status.value != "approved" or current.version != request.expected_version:
             raise
         result = current
@@ -3956,33 +6196,51 @@ async def approve_artifact_candidate(
         artifact = result.result_artifact
         if artifact is None:
             raise AccessUnavailableError("artifact_owner_pending")
-        await access.establish_artifact_owner(
-            ResourceRef.artifact(
-                request.scope_id,
-                family=artifact.family,
-                artifact_id=artifact.artifact_id,
-            ),
-            attestation.proposed_owner,
-            idempotency_key=f"candidate-artifact-owner:{request.scope_id}:{request.candidate_id}",
-            context=_access_audit_context(APPROVE_ARTIFACT_CANDIDATE.operation_id),
-        )
+        try:
+            await access.establish_artifact_owner(
+                ResourceRef.artifact(
+                    request.scope_id,
+                    family=artifact.family,
+                    artifact_id=artifact.artifact_id,
+                ),
+                attestation.proposed_owner,
+                idempotency_key=bounded_idempotency_key(
+                    "candidate-artifact-owner", request.scope_id, request.candidate_id
+                ),
+                context=_access_audit_context(APPROVE_CANDIDATE.operation_id),
+            )
+        except AccessConflictError:
+            # Ownership migration may already have recorded this owner under its own idempotency key.
+            existing = await access.artifact_owner(
+                ResourceRef.artifact(request.scope_id, family=artifact.family, artifact_id=artifact.artifact_id)
+            )
+            if existing is None or existing.owner != attestation.proposed_owner:
+                raise
     return await _candidate_response(http_request, request.scope_id, result)
 
 
-async def reject_artifact_candidate(
-    request: RejectArtifactCandidateRequest,
+async def reject_candidate(
+    request: RejectCandidateRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
-) -> ArtifactCandidate:
+) -> Candidate:
     result = await application.review.for_scope(request.scope_id).reject(mapping.reject_candidate_request(request))
     return await _candidate_response(http_request, request.scope_id, result)
 
 
-async def revise_artifact_candidate(
-    request: ReviseArtifactCandidateRequest,
+async def revise_candidate(
+    request: ReviseCandidateRequest,
     application: Annotated[ServerApplication, Depends(_require_application)],
     http_request: Request,
-) -> ArtifactCandidate:
+) -> Candidate:
+    current = await application.review.for_scope(request.scope_id).get(
+        RuntimeGetCandidateRequest(candidate_id=request.candidate_id)
+    )
+    if current.candidate_kind == "tag":
+        await _require_catalog_target_write(http_request, request.scope_id, current)
+        result = await application.review.for_scope(request.scope_id).revise(mapping.revise_candidate_request(request))
+        return mapping.candidate_response(result)
+    await _require_candidate_target_write(http_request, request.scope_id, current)
     access = access_control_for_mode(
         http_request.app.state.access_control,
         mode=http_request.app.state.access_mode,
@@ -3997,22 +6255,21 @@ async def revise_artifact_candidate(
     return await _candidate_response(http_request, request.scope_id, result)
 
 
-async def _require_candidate_artifact_owner(
-    request: Request,
-    scope_id: str,
-    candidate: ReviewedCandidate,
-) -> None:
-    if candidate.status.value != "approved" or candidate.result_artifact is None:
-        return
+async def _require_candidate_target_write(request: Request, scope_id: str, candidate: RuntimeCandidate[Any]) -> None:
     access = access_control_for_mode(request.app.state.access_control, mode=request.app.state.access_mode)
-    if access is None:
+    if access is None or candidate.target is None:
         return
-    artifact = candidate.result_artifact
-    owner = await access.artifact_owner(
-        ResourceRef.artifact(scope_id, family=artifact.family, artifact_id=artifact.artifact_id)
-    )
-    if owner is None:
-        raise AccessUnavailableError("artifact_owner_pending")
+    if candidate.family in {"prompt", "topic-memory"}:
+        checks = ((AccessAction.SCOPE_ADMIN, ResourceRef.scope(scope_id)),)
+    elif candidate.family == "memory":
+        checks = _base_memory_write_access({
+            "scope_id": scope_id,
+            "artifact_id": candidate.target.artifact_id,
+            "content": {"entries": [{"entry_id": item.entry_id} for item in candidate.proposal.changes]},
+        })
+    else:
+        return
+    await access.require_all(_require_principal(), checks, context=_access_audit_context("review_candidate_target"))
 
 
 def _require_handoff_selection(
@@ -4120,6 +6377,23 @@ def _access_subject_response(value: AccessSubjectRef) -> TransportAccessSubject:
             root=TransportAccessGroup(type="group", id=value.id, description=value.description)
         )
     return TransportAccessSubject(root=_access_principal_response(value))
+
+
+def _supported_access_resource(resource: ResourceRef) -> ResourceRef:
+    if resource.family == "memory":
+        raise BaseOperationNotSupportedError("artifact_family", "memory", "access target")
+    return resource
+
+
+async def _authorize_atomic_tag_write(request: Request, scope_id: str, artifact_id: str, operation: str) -> None:
+    atomic = getattr(_require_application(request), "atomic_memory", None)
+    if atomic is None:
+        raise BaseOperationNotSupportedError("artifact_family", "atomic-memory", "tag writes")
+    application = atomic._application
+    context = _atomic_execution_context(request, operation)
+    async with application.database.transaction() as connection:
+        artifact = await application.artifacts.latest(connection, scope_id, "atomic-memory", artifact_id)
+        await application.security.authorize(connection, scope_id, context, "write", artifact.as_ref())
 
 
 def _access_resource(value: TransportAccessResource) -> ResourceRef:
@@ -4275,6 +6549,8 @@ def _add_route(
     app: FastAPI,
     operation: Operation[_RequestT, _ResponseT],
     endpoint: Callable[..., Awaitable[_ResponseT | Response]],
+    *,
+    response_model_exclude_unset: bool = False,
 ) -> None:
     observed = _observe_application_operation(app, operation, endpoint)
     app.router.add_api_route(
@@ -4288,94 +6564,9 @@ def _add_route(
         summary=operation.summary,
         tags=list(operation.tags),
         dependencies=[] if operation.access is None else [Depends(_authorization_dependency(operation))],
-        route_class_override=_EncodedPathAPIRoute if operation.path.startswith("/v1/scopes/") else None,
+        route_class_override=EncodedPathAPIRoute if operation.path.startswith("/v1/scopes/") else None,
+        response_model_exclude_unset=response_model_exclude_unset,
     )
-
-
-# Collection permission allows identity discovery, but content remains unavailable
-# until every committed identity has its immutable owner relation.
-_COLLECTION_CONTENT_OPERATIONS = frozenset({
-    "search_memory",
-    "list_memory_entries",
-    "list_memory_changes",
-    "prepare_context",
-    "list_managed_skills",
-    "list_artifact_candidates",
-    "get_artifact_candidate",
-    "list_artifacts",
-    "get_artifact",
-    "get_artifact_revision",
-    "list_artifact_revisions",
-    "get_artifact_tags",
-    "query_artifact_tags",
-    "prepare_handoff",
-    "activate_handoff",
-    "finalize_handoff",
-    "handoff_current_work",
-    "generate_experience",
-    "generate_skill",
-})
-
-
-async def _require_selection_content_ready(request: Request, selection: ScopeSelection) -> None:
-    if access_control_for_mode(request.app.state.access_control, mode=request.app.state.access_mode) is None:
-        return
-    scopes = _require_scope_application(request)
-    for scope in await scopes.resolve_selection(_domain_scope_selection(selection)):
-        await require_scope_content_ready(request, scope.scope_id)
-
-
-async def require_scope_content_ready(request: Request, scope_id: str) -> None:
-    """Check an already-authorized collection using content-free catalog identities."""
-
-    access = access_control_for_mode(request.app.state.access_control, mode=request.app.state.access_mode)
-    if access is None:
-        return
-    application = _require_application(request)
-    for identity in await application.records.for_scope(scope_id).logical_artifacts():
-        # Topic Memory is Scope-owned, including manual writes and publication copies.
-        # Its reads use Scope permission, never a pending artifact-owner relation.
-        if identity.family == "topic-memory":
-            continue
-        resource = ResourceRef.artifact(
-            scope_id,
-            family=identity.family,
-            artifact_id=identity.artifact_id,
-            selector=None if identity.entry_id is None else MemoryEntrySelector(entry_id=identity.entry_id),
-        )
-        if await access.artifact_owner(resource) is None:
-            raise AccessUnavailableError("artifact_owner_pending")
-
-
-async def _check_missing_memory_reads(
-    request: Request,
-    access: AccessControlService,
-    checks: Sequence[tuple[AccessAction, ResourceRef]],
-    context: AccessAuditContext,
-) -> None:
-    # A missing owner alone cannot distinguish an absent entry from a pending
-    # owner write. Inspect identities only after authorizing the parent Scope.
-    for action, resource in checks:
-        if (
-            action is not AccessAction.ARTIFACT_READ
-            or resource.family != "memory"
-            or resource.scope_id is None
-            or not isinstance(resource.selector, MemoryEntrySelector)
-        ):
-            continue
-        decision = await access.check(
-            current_principal(), AccessAction.SCOPE_READ, ResourceRef.scope(resource.scope_id), context=context
-        )
-        if not decision.allowed:
-            continue
-        identities = await _require_application(request).records.for_scope(resource.scope_id).logical_artifacts()
-        if not any(
-            identity.family == resource.family
-            and identity.artifact_id == resource.artifact_id
-            and identity.entry_id == resource.selector.entry_id
-            for identity in identities
-        ):
-            raise MemoryEntryNotFoundError(resource.selector.entry_id)
 
 
 def _authorization_dependency(
@@ -4393,28 +6584,43 @@ def _authorization_dependency(
         if access is not None:
             payload = await _authorization_payload(request, operation)
             checks = _resolve_access_requirements(requirement, payload, deployment_id=access.deployment_id)
-            context = _access_audit_context(operation.operation_id)
-            for scope_id in sorted({resource.scope_id for _, resource in checks if resource.scope_id is not None}):
-                await access.bootstrap_static_scope(current_principal(), scope_id, context=context)
-            try:
-                if len(checks) == 1:
-                    action, resource = checks[0]
-                    await access.require(current_principal(), action, resource, context=context)
-                else:
-                    await access.require_all(current_principal(), checks, context=context)
-            except AccessUnavailableError as error:
-                if error.code == "artifact_owner_pending":
-                    await _check_missing_memory_reads(request, access, checks, context)
-                raise
-            if operation.operation_id in _COLLECTION_CONTENT_OPERATIONS:
-                for scope_id in sorted({
-                    resource.scope_id
-                    for _, resource in checks
-                    if resource.type is AccessResourceType.SCOPE and resource.scope_id is not None
-                }):
-                    await require_scope_content_ready(request, scope_id)
+            await _authorize_checks(request, access, checks, operation=operation.operation_id)
 
     return authorize
+
+
+async def _authorize_checks(
+    request: Request,
+    access: AccessControlService,
+    checks: Sequence[tuple[AccessAction, ResourceRef]],
+    *,
+    operation: str,
+) -> None:
+    context = _access_audit_context(operation)
+    principal = current_principal()
+    decisions = (
+        (await access.check(principal, *checks[0], context=context),)
+        if len(checks) == 1
+        else await access.check_batch(principal, checks, context=context)
+    )
+    scopes = set()
+    for (action, resource), decision in zip(checks, decisions, strict=True):
+        if decision.allowed:
+            continue
+        if decision.reason_code not in {
+            "no-matching-binding",
+            "no-matching-policy",
+        } or not access.can_bootstrap_static_scope(principal, action, resource):
+            _require_allowed(decision)
+        scopes.add(cast(str, resource.scope_id))
+    if not scopes:
+        return
+    for scope_id in sorted(scopes):
+        await access.bootstrap_static_scope(principal, scope_id, context=context)
+    if len(checks) == 1:
+        await access.require(principal, *checks[0], context=context)
+    else:
+        await access.require_all(principal, checks, context=context)
 
 
 async def _authorization_payload(request: Request, operation: Operation[Any, Any]) -> Mapping[str, Any]:
@@ -4422,7 +6628,7 @@ async def _authorization_payload(request: Request, operation: Operation[Any, Any
     if operation.request_type is None:
         return path_values
     if operation.request_location == "query":
-        return {**path_values, **request.query_params}
+        return {**request.query_params, **path_values}
     try:
         value = await request.json()
     except (UnicodeDecodeError, ValueError) as error:
@@ -4512,18 +6718,14 @@ def _memory_artifact_resource(payload: Mapping[str, Any]) -> ResourceRef:
     )
 
 
-def _exact_memory_access(
-    payload: Mapping[str, Any],
-    _deployment_id: str,
-) -> tuple[tuple[AccessAction, ResourceRef], ...]:
-    return ((AccessAction.ARTIFACT_READ, _memory_artifact_resource(payload)),)
+def _exact_memory_access(payload: Mapping[str, Any], _deployment_id: str):
+    # Exact legacy membership is checked before authorizing its mapped Atomic identity.
+    return ()
 
 
-def _exact_memory_write_access(
-    payload: Mapping[str, Any],
-    _deployment_id: str,
-) -> tuple[tuple[AccessAction, ResourceRef], ...]:
-    return ((AccessAction.ARTIFACT_WRITE, _memory_artifact_resource(payload)),)
+def _exact_memory_write_access(payload: Mapping[str, Any], _deployment_id: str):
+    # Citation writes have no equivalent Atomic collection precondition.
+    return ()
 
 
 def _commit_handoff_access(
@@ -4695,7 +6897,7 @@ def _path_artifact_family(payload: Mapping[str, Any]) -> str:
 
 def _path_artifact_read_family(payload: Mapping[str, Any]) -> str:
     try:
-        return ArtifactReadFamily(_nested_request_value(payload, "family")).value
+        return ArtifactReadFamily(_nested_request_value(payload, "family")).root
     except ValueError as error:
         raise AccessInvalidRequestError("artifact-family") from error
 
@@ -4706,13 +6908,35 @@ def _path_artifact_read_access(
 ) -> tuple[tuple[AccessAction, ResourceRef], ...]:
     if _path_artifact_read_family(payload) in {BaseArtifactFamily.MEMORY.value, "topic-memory"}:
         return _path_scope_access(payload, action=AccessAction.SCOPE_READ)
-    return _path_artifact_access(payload, action=AccessAction.ARTIFACT_READ)
+    return (
+        (
+            AccessAction.ARTIFACT_READ,
+            ResourceRef.artifact(
+                _nested_request_value(payload, "scope_id"),
+                family=_path_artifact_read_family(payload),
+                artifact_id=_nested_request_value(payload, "artifact_id"),
+            ),
+        ),
+    )
 
 
 def _path_artifact_write_access(
     payload: Mapping[str, Any],
     _deployment_id: str,
 ) -> tuple[tuple[AccessAction, ResourceRef], ...]:
+    from powercontext.builtin.plugins.families import is_plugin_family
+
+    if is_plugin_family(family := _path_artifact_read_family(payload)):
+        return (
+            (
+                AccessAction.ARTIFACT_WRITE,
+                ResourceRef.artifact(
+                    _nested_request_value(payload, "scope_id"),
+                    family=family,
+                    artifact_id=_nested_request_value(payload, "artifact_id"),
+                ),
+            ),
+        )
     family = _path_artifact_family(payload)
     if family in {BaseArtifactFamily.PROMPT.value, "topic-memory"}:
         # Scope-owned configuration and knowledge cannot use retained Artifact ownership.
@@ -4726,7 +6950,8 @@ def _path_artifact_tags_write_access(
     payload: Mapping[str, Any],
     _deployment_id: str,
 ) -> tuple[tuple[AccessAction, ResourceRef], ...]:
-    if _path_artifact_family(payload) in {
+    family = _path_artifact_read_family(payload)
+    if family in {
         BaseArtifactFamily.MEMORY.value,
         BaseArtifactFamily.PROMPT.value,
         "topic-memory",
@@ -4734,7 +6959,16 @@ def _path_artifact_tags_write_access(
         # Scope-owned knowledge and configuration metadata require current
         # Scope administration, even if an Artifact owner binding remains.
         return _path_scope_access(payload, action=AccessAction.SCOPE_ADMIN)
-    return _path_artifact_access(payload, action=AccessAction.ARTIFACT_WRITE)
+    return (
+        (
+            AccessAction.ARTIFACT_WRITE,
+            ResourceRef.artifact(
+                _nested_request_value(payload, "scope_id"),
+                family=family,
+                artifact_id=_nested_request_value(payload, "artifact_id"),
+            ),
+        ),
+    )
 
 
 def _path_memory_entry_access(
@@ -4755,18 +6989,12 @@ def _path_memory_entry_access(
     )
 
 
-def _path_memory_entry_read_access(
-    payload: Mapping[str, Any],
-    _deployment_id: str,
-) -> tuple[tuple[AccessAction, ResourceRef], ...]:
-    return _path_memory_entry_access(payload, action=AccessAction.ARTIFACT_READ)
+def _path_memory_entry_read_access(payload: Mapping[str, Any], _deployment_id: str):
+    return ()
 
 
-def _path_memory_entry_write_access(
-    payload: Mapping[str, Any],
-    _deployment_id: str,
-) -> tuple[tuple[AccessAction, ResourceRef], ...]:
-    return _path_memory_entry_access(payload, action=AccessAction.ARTIFACT_WRITE)
+def _path_memory_entry_write_access(payload: Mapping[str, Any], _deployment_id: str):
+    return ()
 
 
 def _base_memory_write_access(
@@ -4870,6 +7098,9 @@ _NAMED_ACCESS_RESOLVERS: dict[
     str,
     Callable[[Mapping[str, Any], str], tuple[tuple[AccessAction, ResourceRef], ...]],
 ] = {
+    "atomic_memory_domain_access": _atomic_memory_domain_access,
+    "artifact_merge_domain_access": _artifact_merge_domain_access,
+    "atomic_memory_state_access": _atomic_memory_state_access,
     "acknowledge_handoff_access": _acknowledge_handoff_resolver,
     "continue_handoff_access": _continue_handoff_resolver,
     "commit_handoff_access": _commit_handoff_access,
@@ -4923,30 +7154,15 @@ def _mapping_revision(value: Mapping[str, Any]) -> int:
     return revision
 
 
-class _EncodedPathAPIRoute(APIRoute):
-    """Match scoped resources against raw paths and decode each identity exactly once."""
+def _operation_error_status(error: Exception) -> tuple[int, str]:
+    """Classify an endpoint exception for logs, spans and metrics."""
 
-    @override
-    def matches(self, scope: Scope) -> tuple[Match, Scope]:
-        raw_path = scope.get("raw_path")
-        if scope["type"] != "http" or not isinstance(raw_path, bytes):
-            return super().matches(scope)
-        try:
-            encoded_path = raw_path.decode("ascii")
-        except UnicodeDecodeError:
-            return super().matches(scope)
-        encoded_scope = dict(scope)
-        encoded_scope["path"] = encoded_path
-        root_path = scope.get("root_path", "")
-        if root_path:
-            encoded_scope["root_path"] = quote(str(root_path), safe="/")
-        match, child_scope = super().matches(cast(Scope, encoded_scope))
-        if match is not Match.NONE:
-            child_scope["path_params"] = {
-                key: unquote(value) if isinstance(value, str) else value
-                for key, value in child_scope.get("path_params", {}).items()
-            }
-        return match, child_scope
+    # Endpoints may raise a validation error after dispatch, for example a deployment-configured
+    # Source limit. Report the 422 the exception handler returns instead of an internal failure.
+    if isinstance(error, (RequestValidationError, PydanticValidationError)):
+        return status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid_request"
+    response_status, error_code, _, _ = _map_error(error)
+    return response_status, error_code
 
 
 def _observe_application_operation(
@@ -4957,72 +7173,197 @@ def _observe_application_operation(
     @wraps(endpoint)
     async def observed_endpoint(*args: Any, **kwargs: Any) -> _ResponseT | Response:
         started_at = perf_counter()
-        span = _start_application_span(app, operation)
-        try:
-            await _validate_current_scope(app, operation, args, kwargs)
-            result = await endpoint(*args, **kwargs)
-        except asyncio.CancelledError:
-            _observe_application(app, operation, "cancelled", started_at)
-            _log_operation(
-                logging.INFO,
-                "PowerContext application operation cancelled",
-                operation=operation.operation_id,
-                outcome="cancelled",
+        scope_ids = _application_scope_ids(operation, args, kwargs)
+        with log_context({"scope": scope_ids[0] if len(scope_ids) == 1 else None}):
+            span = _start_application_span(app, operation)
+            _set_scope_attributes(span, scope_ids)
+            try:
+                async with (
+                    owner_recovery_session(app.state.owner_recovery),
+                    _current_scope(app, operation, args, kwargs),
+                ):
+                    result = await endpoint(*args, **kwargs)
+            except asyncio.CancelledError:
+                observe_artifact_read(
+                    app.state.metrics, operation.operation_id, kwargs, started_at=started_at, outcome="cancelled"
+                )
+                observe_retrieval(
+                    app.state.metrics, operation.operation_id, kwargs, started_at=started_at, outcome="cancelled"
+                )
+                _observe_application(app, operation, "cancelled", started_at)
+                _log_operation(
+                    logging.INFO,
+                    "PowerContext application operation cancelled",
+                    operation=operation.operation_id,
+                    outcome="cancelled",
+                    started_at=started_at,
+                )
+                _log_scope_operations(operation, scope_ids, "cancelled", started_at)
+                _finish_span(span, "cancelled")
+                raise
+            except Exception as error:
+                response_status, error_code = _operation_error_status(error)
+                observe_artifact_read(
+                    app.state.metrics,
+                    operation.operation_id,
+                    kwargs,
+                    started_at=started_at,
+                    outcome="failure",
+                    error_code=error_code,
+                    status_code=response_status,
+                )
+                observe_retrieval(
+                    app.state.metrics,
+                    operation.operation_id,
+                    kwargs,
+                    started_at=started_at,
+                    outcome="failure",
+                    error_code=error_code,
+                    status_code=response_status,
+                )
+                _observe_application(app, operation, "failure", started_at)
+                diagnostic_error = _application_log_error(operation, response_status, error)
+                try:
+                    _log_operation(
+                        logging.ERROR if response_status >= status.HTTP_500_INTERNAL_SERVER_ERROR else logging.WARNING,
+                        "PowerContext application operation failed",
+                        operation=operation.operation_id,
+                        outcome="failure",
+                        started_at=started_at,
+                        error=diagnostic_error,
+                        error_code=error_code,
+                        status_code=response_status,
+                    )
+                    _log_scope_operations(
+                        operation, scope_ids, "failure", started_at, error_code=error_code, status_code=response_status
+                    )
+                    _finish_span(
+                        span, "failure", error=diagnostic_error, error_code=error_code, status_code=response_status
+                    )
+                finally:
+                    # Unlike the except target, this alias is not cleared by Python.
+                    # Its traceback can otherwise retain this frame and the entire app.
+                    del diagnostic_error
+                raise
+            resolved = getattr(result, "scope_ids", None)
+            if isinstance(resolved, (list, tuple)) and all(isinstance(scope, str) for scope in resolved):
+                scope_ids = tuple(sorted(set(resolved)))
+                _set_scope_attributes(span, scope_ids)
+            observe_artifact_read(
+                app.state.metrics,
+                operation.operation_id,
+                kwargs,
                 started_at=started_at,
+                outcome="success",
+                result=result,
             )
-            _finish_span(span, "cancelled")
-            raise
-        except Exception as error:
-            _observe_application(app, operation, "failure", started_at)
-            response_status, error_code, _, _ = _map_error(error)
-            diagnostic_error = _application_log_error(operation, response_status, error)
-            _log_operation(
-                logging.ERROR if response_status >= status.HTTP_500_INTERNAL_SERVER_ERROR else logging.WARNING,
-                "PowerContext application operation failed",
-                operation=operation.operation_id,
-                outcome="failure",
+            observe_retrieval(
+                app.state.metrics,
+                operation.operation_id,
+                kwargs,
                 started_at=started_at,
-                error=diagnostic_error,
-                error_code=error_code,
+                outcome="success",
+                result=result,
             )
-            _finish_span(span, "failure", error=diagnostic_error)
-            raise
-        outcome = _application_outcome(result)
-        _observe_application(app, operation, outcome, started_at)
-        _finish_span(span, outcome)
-        return result
+            outcome = _application_outcome(result)
+            _observe_application(app, operation, outcome, started_at)
+            _log_scope_operations(operation, scope_ids, outcome, started_at)
+            _finish_span(span, outcome)
+            return result
 
     return observed_endpoint
+
+
+def _application_scope_ids(
+    operation: Operation[Any, Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[str, ...]:
+    """Reuse declared resource selectors after route authorization and request validation."""
+    if operation.access is None:
+        return ()
+    with suppress(Exception):
+        payload: dict[str, Any] = {}
+        for value in (*args, *kwargs.values()):
+            if isinstance(value, Request):
+                payload.update(value.path_params)
+            elif operation.request_type is not None and isinstance(value, operation.request_type):
+                payload.update(value.model_dump(mode="json"))
+        # Path parameters can also be standalone endpoint arguments.
+        payload.update({key: value for key, value in kwargs.items() if isinstance(value, str)})
+        checks = _resolve_access_requirements(operation.access, payload, deployment_id="observability")
+        return tuple(sorted({resource.scope_id for _, resource in checks if resource.scope_id is not None}))
+    return ()
+
+
+def _set_scope_attributes(span: Any | None, scope_ids: tuple[str, ...]) -> None:
+    if span is not None and scope_ids:
+        with suppress(Exception):
+            span.set_attributes({
+                "powercontext.scope.ids": scope_ids,
+                **({"powercontext.scope.id": scope_ids[0]} if len(scope_ids) == 1 else {}),
+            })
+
+
+def _log_scope_operations(
+    operation: Operation[Any, Any],
+    scope_ids: tuple[str, ...],
+    outcome: str,
+    started_at: float,
+    *,
+    error_code: str | None = None,
+    status_code: int | None = None,
+) -> None:
+    # Each row is one Scope's involvement, not another unique request. No identity metric labels.
+    for scope_id in scope_ids:
+        log_safely(
+            logger,
+            logging.INFO,
+            "PowerContext scoped application operation completed",
+            extra={
+                "event": "application.scope.completed",
+                "operation": operation.operation_id,
+                "unit": "application",
+                "scope": scope_id,
+                "outcome": outcome,
+                "duration_ms": max(perf_counter() - started_at, 0) * 1000,
+                **({"error_code": error_code} if error_code is not None else {}),
+                **({"status_code": status_code} if status_code is not None else {}),
+            },
+        )
 
 
 def _sensitive_operation_error(error: Exception) -> bool:
     return isinstance(
         error,
         (
+            InferencePrivacyError,
+            InvalidInferenceOutputError,
             AccessControlError,
             RemoteSkillDistributionError,
         ),
     )
 
 
-async def _validate_current_scope(
+@asynccontextmanager
+async def _current_scope(
     app: FastAPI,
     operation: Operation[Any, Any],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-) -> None:
-    if operation.scope_mode != "current" or operation.request_type is None:
-        return
+) -> AsyncIterator[None]:
     scopes = getattr(app.state.application, "scopes", None)
-    if scopes is None:
-        return
-    request = next(
-        (value for value in (*args, *kwargs.values()) if isinstance(value, operation.request_type)),
-        None,
-    )
-    scope_id = getattr(request, "scope_id", None)
-    if isinstance(scope_id, str):
-        await scopes.get(scope_id)
+    if operation.scope_mode == "current" and operation.request_type is not None and scopes is not None:
+        request = next(
+            (value for value in (*args, *kwargs.values()) if isinstance(value, operation.request_type)),
+            None,
+        )
+        scope_id = getattr(request, "scope_id", None)
+        if isinstance(scope_id, str):
+            if isinstance(app.state.application, BuiltinRuntime):
+                async with app.state.application._scope_operation(scope_id):
+                    yield
+                return
+            await scopes.get(scope_id)
+    yield
 
 
 def _start_application_span(app: FastAPI, operation: Operation[Any, Any]) -> Any | None:
@@ -5042,10 +7383,24 @@ def _start_application_span(app: FastAPI, operation: Operation[Any, Any]) -> Any
     )
 
 
-def _finish_span(span: Any | None, outcome: str, *, error: BaseException | None = None) -> None:
+def _finish_span(
+    span: Any | None,
+    outcome: str,
+    *,
+    error: BaseException | None = None,
+    error_code: str | None = None,
+    status_code: int | None = None,
+) -> None:
     if span is not None:
         with suppress(Exception):
-            span.finish(outcome, error=error)
+            attributes: dict[str, Any] = {}
+            if status_code is not None:
+                attributes["http.response.status_code"] = status_code
+            if error_code is not None:
+                category = error_category(error_code, status_code=status_code, outcome=outcome)
+                if category is not None:
+                    attributes["powercontext.error.category"] = category
+            span.finish(outcome, error=error, attributes=attributes or None)
 
 
 def _observe_application(
@@ -5090,6 +7445,7 @@ def _log_operation(
     started_at: float,
     error: Exception | None = None,
     error_code: str | None = None,
+    status_code: int | None = None,
 ) -> None:
     extra = {
         "event": "application.operation.completed",
@@ -5101,7 +7457,16 @@ def _log_operation(
     }
     if error_code is not None:
         extra["error_code"] = error_code
+    if status_code is not None:
+        extra["status_code"] = status_code
     log_safely(logger, level, message, exc_info=error, extra=extra)
+
+
+def _application_error_response(error: Exception) -> JSONResponse:
+    response_status, code, message, details = _map_error(error)
+    response = _error_response(response_status, code=code, message=message, details=details)
+    _set_error_headers(response, error)
+    return response
 
 
 def _error_response(
@@ -5134,11 +7499,38 @@ def _set_error_headers(response: Response, error: Exception) -> None:
 
 
 def _map_error(error: Exception) -> tuple[int, str, str, dict[str, Any] | None]:
+    from powercontext.builtin.persistence.source_collection import SourceCollectionError
+
+    if isinstance(error, PluginCallError):
+        return error.status, error.code, error.message, error.details
+    if isinstance(error, SourceCollectionError):
+        return error.status, error.code, error.message, None
+    if isinstance(error, DreamError) and error.code == "client_upgrade_required":
+        return 426, error.code, "Upgrade to a client supporting Dream contract 2.", {"required_dream_contract": 2}
+    if isinstance(error, ArtifactSearchFamilyNotFound):
+        return status.HTTP_404_NOT_FOUND, "artifact_family_not_found", "The Artifact Family was not found.", None
+    if isinstance(error, ArtifactSearchUnavailable):
+        return (
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "artifact_search_unavailable",
+            "The declared search index or resource is not ready.",
+            None,
+        )
+    if isinstance(error, ArtifactSearchUnsupported):
+        return (
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "artifact_search_not_supported",
+            "The Artifact search capability is unavailable.",
+            None if error.field is None else {"field": error.field},
+        )
+    if isinstance(error, CodeError):
+        return error.status, error.code, "The code query could not be completed.", None
     access_error = _map_access_error(error)
     if access_error is not None:
         return access_error
     if isinstance(error, (DreamError, EvidenceResolutionError)):
         statuses = {
+            "client_upgrade_required": 426,
             "idempotency_conflict": 409,
             "artifact_conflict": 409,
             "dream_not_found": 404,
@@ -5155,6 +7547,73 @@ def _map_error(error: Exception) -> tuple[int, str, str, dict[str, Any] | None]:
 
 
 def _map_service_error(error: Exception) -> tuple[int, str, str, dict[str, Any] | None] | None:  # noqa: C901
+    if isinstance(error, BaseOperationNotSupportedError):
+        if error.kind == "artifact_family" and error.name == "memory":
+            alternatives, instruction = {
+                "citation read": (
+                    [
+                        "GET /v1/scopes/{scope_id}/artifacts/atomic-memory/{artifact_id}/revisions/{revision}",
+                        "POST /v1/memory/entries/get",
+                    ],
+                    "Read the exact Atomic Artifact revision, or resolve the legacy logical identity with target.",
+                ),
+                "citation revise": (
+                    ["PUT /v1/scopes/{scope_id}/artifacts/atomic-memory/{artifact_id}"],
+                    "Read the Atomic Artifact and use its content ETag for the replacement precondition.",
+                ),
+                "citation retire": (
+                    ["POST /v1/atomic-memory/lifecycle"],
+                    "Use forgotten with the exact Atomic Artifact reference and current state_version.",
+                ),
+                "collection capacity": (
+                    [],
+                    "Atomic Memory has no collection capacity budget; this query has no equivalent.",
+                ),
+                "continuous collection changes": (
+                    [],
+                    "Legacy collection history is archived offline; there is no continuous changes stream after "
+                    "migration.",
+                ),
+                "collection compaction": (
+                    [],
+                    "Atomic Memory has no collection compaction or collection capacity recovery operation.",
+                ),
+                "collection tag query": (
+                    ["POST /v1/atomic-memory/list", "POST /v1/atomic-memory/search"],
+                    "Apply tag filters to independent Atomic Artifacts.",
+                ),
+            }.get(
+                error.operation,
+                (
+                    ["POST /v1/scopes/{scope_id}/artifacts", "POST /v1/atomic-memory/list"],
+                    "Use independent atomic-memory Artifact identities and their content/state preconditions; "
+                    "resolve migrated legacy identities through POST /v1/memory/entries/get with target.",
+                ),
+            )
+            return (
+                422,
+                "legacy_memory_operation_unsupported",
+                "The legacy Memory collection contract cannot continue for this operation. "
+                "Update the client/SDK and host plugin to a release compatible with this Server, "
+                "rerun powercontext setup for the affected host and profile, fully restart the host, "
+                "and rerun Doctor. Search again for an Atomic Memory artifact reference. "
+                "Reconstruct the request using Atomic Memory operations; do not drop collection CAS "
+                "preconditions and retry automatically.",
+                {
+                    "kind": error.kind,
+                    "name": error.name,
+                    "operation": error.operation,
+                    "alternatives": alternatives,
+                    "instruction": instruction,
+                },
+            )
+        return (
+            422,
+            "operation_not_supported",
+            str(error),
+            {"kind": error.kind, "name": error.name, "operation": error.operation},
+        )
+
     if isinstance(error, PromptError):
         code = 503 if error.during_inference else 500 if error.code == "invalid_prompt_demonstrations" else 422
         return code, error.code, str(error), None
@@ -5359,6 +7818,13 @@ def _map_scope_error(error: Exception) -> tuple[int, str, str, dict[str, Any] | 
             "The publication key identifies a different source Artifact.",
             None,
         )
+    if isinstance(error, ScopeBindingTargetMissingError):
+        return (
+            status.HTTP_409_CONFLICT,
+            "scope_binding_target_missing",
+            "The persisted Scope binding references a missing Scope. Operator repair is required.",
+            {"scope_id": error.scope_id},
+        )
     if isinstance(error, (ScopeNotFoundError, ScopeBindingNotFoundError)):
         return status.HTTP_404_NOT_FOUND, "scope_not_found", "The requested Scope was not found.", None
     if isinstance(error, ScopeVersionConflictError):
@@ -5382,6 +7848,30 @@ def _map_scope_error(error: Exception) -> tuple[int, str, str, dict[str, Any] | 
             "The Scope relationship is invalid.",
             {"relationship": error.relationship, "issue": error.issue},
         )
+    return None
+
+
+_CANDIDATE_ERROR_REASONS = {
+    ("after_tags", "the candidate exceeds the deployment's"): ("after_tags", "tag_limit_exceeded"),
+    ("artifacts", "must include the exact target"): ("artifact_refs", "target_not_in_artifact_refs"),
+    ("artifacts", "new managed Skill lineage"): ("artifact_refs", "skill_lineage_not_permitted"),
+    ("artifacts", "managed Skill lineage"): ("artifact_refs", "target_not_in_artifact_refs"),
+    ("target", "must identify a"): ("target", "target_family_mismatch"),
+    ("target", "Artifact is not available in this scope"): ("target", "target_unavailable"),
+}
+
+
+def _candidate_error_details(error: InvalidCandidateError) -> dict[str, Any] | None:
+    for (field, prefix), (public_field, reason) in _CANDIDATE_ERROR_REASONS.items():
+        if error.field == field and error.detail.startswith(prefix):
+            details: dict[str, Any] = {"field": public_field, "reason": reason}
+            if field == "after_tags":
+                limit = re.search(r"deployment's (\d+)-tag", error.detail)
+                if limit is not None:
+                    details["limit"] = int(limit.group(1))
+            return details
+    # Internal-only fields (audit, basis, family) and reasons shared by several
+    # public fields (evidence) have no stable name a caller can act on.
     return None
 
 
@@ -5410,7 +7900,12 @@ def _map_candidate_error(error: Exception) -> tuple[int, str, str, dict[str, Any
             {"status": error.status},
         )
     if isinstance(error, InvalidCandidateError):
-        return status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid_request", "The request is invalid.", None
+        return (
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "invalid_request",
+            "The request is invalid.",
+            _candidate_error_details(error),
+        )
     return None
 
 
@@ -5438,17 +7933,146 @@ def _map_report_error(error: Exception) -> tuple[int, str, str, dict[str, Any] |
 
 
 def _map_domain_error(error: Exception) -> tuple[int, str, str, dict[str, Any] | None]:
+    if isinstance(error, TopicMemoryBlockNotFoundError):
+        return (
+            status.HTTP_404_NOT_FOUND,
+            "topic_memory_block_not_found",
+            "The Topic Memory block was not found in this Scope.",
+            None,
+        )
+    if isinstance(error, TopicMemoryBlockConflictError):
+        return (
+            status.HTTP_409_CONFLICT,
+            "topic_memory_block_conflict",
+            "The Topic Memory block no longer owns this frontier.",
+            None,
+        )
+    artifact_merge = _map_artifact_merge_error(error)
+    if artifact_merge is not None:
+        return artifact_merge
     source_ingestion = _map_source_ingestion_error(error)
     if source_ingestion is not None:
         return source_ingestion
+    memory_error = _map_memory_error(error)
+    if memory_error is not None:
+        return memory_error
+    if isinstance(
+        error,
+        (
+            HandoffScopeMismatchError,
+            InvalidHandoffReferenceError,
+            InvalidRuntimeRequestError,
+        ),
+    ):
+        return (
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "invalid_request",
+            "The request is invalid.",
+            _invalid_request_details(error),
+        )
+    inference_error = _map_context_inference_error(error)
+    if inference_error is not None:
+        return inference_error
+    return status.HTTP_500_INTERNAL_SERVER_ERROR, "internal_error", "The Server failed.", None
+
+
+def _map_context_inference_error(error: Exception) -> tuple[int, str, str, dict[str, Any] | None] | None:
+    if isinstance(error, InferenceBudgetExceededError):
+        _observe_inference_budget_rejection(error)
+        return (
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "inference_budget_exceeded",
+            "The inference request does not fit the configured budget.",
+            error.details(),
+        )
+    if isinstance(error, InferencePrivacyError):
+        code = 403 if error.decision == "block" else 503
+        return (
+            code,
+            f"inference_privacy_{error.decision}",
+            "Model content was not admitted.",
+            {"phase": error.phase, "reason_codes": list(error.reason_codes)},
+        )
+    if isinstance(error, ContextCheckTooLargeError):
+        return status.HTTP_413_CONTENT_TOO_LARGE, "context_payload_too_large", str(error), None
+    if isinstance(error, InferenceTimeoutError):
+        return status.HTTP_503_SERVICE_UNAVAILABLE, "inference_timeout", "Model inference timed out.", None
+    if isinstance(error, InferenceUnavailableError):
+        return status.HTTP_503_SERVICE_UNAVAILABLE, "inference_unavailable", "Model inference is unavailable.", None
+    if isinstance(error, InvalidInferenceOutputError):
+        return status.HTTP_503_SERVICE_UNAVAILABLE, "invalid_model_output", "Model output failed validation.", None
+    return None
+
+
+def _observe_inference_budget_rejection(error: InferenceBudgetExceededError) -> None:
+    """Record one budget rejection with its bounded, content-free facts."""
+
+    # The same exception is classified while building the response and while logging the
+    # request outcome, so one rejection must stay one record.
+    if getattr(error, "_budget_observed", False):
+        return
+    setattr(error, "_budget_observed", True)  # noqa: B010 - one exception must yield one record
+    decision = error.decision
+    log_safely(
+        logger,
+        logging.INFO,
+        "Inference request rejected by budget",
+        extra={
+            "event": "inference.budget.rejected",
+            "outcome": "rejected",
+            "operation": decision.operation,
+            "unit": "inference",
+            "budget_unit": decision.unit,
+            "output_reserve_tokens": decision.output_reserve_tokens,
+            "safety_margin_tokens": decision.safety_margin_tokens,
+            "scope": current_log_context().get("scope"),
+            "stage": decision.stage,
+            "budget_dimension": decision.dimension,
+            "budget_phase": decision.phase,
+            "estimated_value": decision.estimated_value,
+            "limit_value": decision.limit_value,
+            "estimator_id": decision.estimator_id,
+            "estimator_version": decision.estimator_version,
+        },
+    )
+
+
+def _map_artifact_merge_error(error: Exception) -> tuple[int, str, str, dict[str, Any] | None] | None:
+    if isinstance(error, AtomicMemoryIndexError):
+        return 503, error.code, str(error), None
+    if isinstance(error, AtomicMemoryError):
+        code = 422 if isinstance(error, InvalidAtomicMemoryPreviewError) else 409
+        return code, error.code, str(error), None
+    if isinstance(
+        error,
+        (
+            ArtifactMergeConflictError,
+            ArtifactMergeRelationError,
+            InvalidArtifactMergeStateError,
+            ArtifactMergePreviewExpiredError,
+        ),
+    ):
+        return status.HTTP_409_CONFLICT, error.code, str(error), None
+    if isinstance(error, InvalidArtifactMergePreviewError):
+        return status.HTTP_422_UNPROCESSABLE_CONTENT, error.code, str(error), None
+    return None
+
+
+def _map_memory_error(error: Exception) -> tuple[int, str, str, dict[str, Any] | None] | None:
     if isinstance(error, ArtifactNotFoundError):
         return status.HTTP_404_NOT_FOUND, "artifact_not_found", "The requested Artifact was not found.", None
     if isinstance(error, MemoryEntryNotFoundError):
         return status.HTTP_404_NOT_FOUND, "memory_not_found", "The requested Memory value was not found.", None
-    if isinstance(error, RevisionConflictError):
-        return status.HTTP_409_CONFLICT, "revision_conflict", "The Memory Revision is stale.", None
-    if isinstance(error, MemoryEntryInactiveError):
-        return status.HTTP_409_CONFLICT, "memory_entry_inactive", "The Memory entry is inactive.", None
+    memory_conflict = _map_memory_conflict_error(error)
+    if memory_conflict is not None:
+        return memory_conflict
+    if isinstance(error, MemoryWriteRejectedError):
+        return (
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "memory_write_rejected",
+            "The Memory write was rejected by the configured gate.",
+            {"code": error.code, "reason": error.reason},
+        )
     if isinstance(error, CapabilityNotSupportedError):
         return (
             status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -5460,22 +8084,62 @@ def _map_domain_error(error: Exception) -> tuple[int, str, str, dict[str, Any] |
         error,
         (
             InvalidMemoryCandidateError,
-            InvalidMemoryCitationError,
             InvalidMemoryEvidenceError,
-            HandoffScopeMismatchError,
-            InvalidHandoffReferenceError,
-            InvalidRuntimeRequestError,
         ),
     ):
-        return status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid_request", "The request is invalid.", None
-    if isinstance(error, InferenceTimeoutError):
-        return status.HTTP_503_SERVICE_UNAVAILABLE, "inference_timeout", "Model inference timed out.", None
-    if isinstance(error, InferenceUnavailableError):
-        return status.HTTP_503_SERVICE_UNAVAILABLE, "inference_unavailable", "Model inference is unavailable.", None
-    return status.HTTP_500_INTERNAL_SERVER_ERROR, "internal_error", "The Server failed.", None
+        return (
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "invalid_request",
+            "The request is invalid.",
+            _invalid_request_details(error),
+        )
+    return None
+
+
+def _map_memory_conflict_error(error: Exception) -> tuple[int, str, str, dict[str, Any] | None] | None:
+    if isinstance(error, RevisionConflictError):
+        return status.HTTP_409_CONFLICT, "revision_conflict", "The Memory Revision is stale.", None
+    if isinstance(error, MemoryCapacityExceededError):
+        return (
+            status.HTTP_409_CONFLICT,
+            "memory_capacity_exceeded",
+            "The Memory has reached its capacity budget.",
+            {"dimension": error.dimension, "limit": error.limit, "observed": error.observed},
+        )
+    if isinstance(error, MemoryEntryInactiveError):
+        return status.HTTP_409_CONFLICT, "memory_entry_inactive", "The Memory entry is inactive.", None
+    return None
+
+
+def _invalid_request_details(error: Exception) -> dict[str, Any] | None:
+    if (
+        isinstance(error, InvalidMemoryCandidateError)
+        and error.code == "canonical"
+        and error.canonical_code is not None
+    ):
+        return {"code": error.canonical_code, "message": str(error.detail)}
+    if isinstance(error, InvalidRuntimeRequestError):
+        reason = _WORKING_NOTE_EXPIRY_REASONS.get(error.code)
+        if reason is not None:
+            return {"field": "expires_at", "reason": reason}
+        return {"reason": error.code}
+    return None
+
+
+_WORKING_NOTE_EXPIRY_REASONS = {
+    "working-note-expiry-timezone": "missing_time_zone",
+    "working-note-expiry-past": "not_in_future",
+}
 
 
 def _map_source_ingestion_error(error: Exception) -> tuple[int, str, str, dict[str, Any] | None] | None:
+    if isinstance(error, InvalidSourceReferenceError):
+        return (
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "invalid_request",
+            "The Source reference is invalid.",
+            {"field": error.field},
+        )
     if isinstance(error, SourceConflictError):
         return status.HTTP_409_CONFLICT, "source_conflict", "The Source identity has different content.", None
     if isinstance(error, InvalidConnectorRunError):

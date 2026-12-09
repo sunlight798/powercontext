@@ -1,41 +1,29 @@
+<!-- POWERCONTEXT-GUIDANCE:START -->
 # Scope and Memory
 
 ## Resolve Scope
 
-Before the first data-plane call, use `resolve_scope_binding` to obtain one
-Server-owned Scope. Supply an explicit Scope only when the host or user selected
-an existing one; otherwise let the Server use its durable binding or default.
-Reuse the returned `scope_id` for the task. Never derive or invent a Scope ID
-from a repository, directory, branch, Agent, or prompt.
+Follow the [host binding](host.md). Prefer the exact current-request Scope or the host's implicitly bound tools. If a tool schema omits Scope, let its native adapter supply it; do not bypass that binding with a Server-default resolver. For filesystem bindings, locate this installed Skill's plugin root, follow the documented resolver with the actual workspace/session identity, and reuse its successful result. A missing resolver or conflicting identity is a failure, not permission to guess a Scope or change a binding. A workspace change does not replace a current Session override.
 
-When the user explicitly establishes an independent result boundary, inspect
-the current Scope, call `create_scope` with the established Parent and
-references, then bind the host identity when the integration supports durable
-binding. Creating or switching a Scope is a host action, not an implicit result
-of an ordinary Memory or Handoff call.
+Use the available Server resolver only when the host binding permits it. Creating, binding or switching a Scope requires the user's corresponding intent; never derive an ID from a repository, branch, directory or prompt. Before durable Handoff or latest continuation, verify that the selected Scope is the intended result boundary.
 
 ## Read Memory
 
-- Use `search_memory` with a focused query, `mode: "auto"`, and no more than
-  eight results.
-- Use `list_memory_entries` for an explicitly requested inventory of active entries in the current scope.
-- Set `include_inactive` to `true` only when the user explicitly asks to audit
-  retired entries or the complete Memory snapshot.
-- Use `get_memory_entry` with the exact returned `citation` when immutable entry
-  details are needed.
+- Use `search_memory` with a focused query, `mode: "auto"`, and at most eight results. Current hits contain `memory.artifact`, text, state, and `state_version`; they do not contain legacy entry citations.
+- Use `list_atomic_memories` for requested inventories, explicit state filters, and `next_cursor` pagination. Default to active memories. Include forgotten, merged, or retired memories only for an explicit audit.
+- Use `get_artifact_revision` with the exact `atomic-memory` ArtifactRef to inspect immutable content and lineage. Use `get_artifact` for current content and `get_atomic_memory_state` for current lifecycle state.
 
-## Write Memory Only On Request
+## Save or change Memory on request
 
-Call `remember_memory` only when the user explicitly asks to persist reusable
-project context.
+Call `remember_memory` only when the user explicitly asks to persist reusable project context.
 
-Store concise, self-contained entries such as a decision, constraint,
-current-state, task-outcome, or next-step. Never store secrets, credentials,
-private tokens, or transient logs.
+Choose a `kind` that preserves the user's meaning. The schema accepts an application-defined string; recommended values are `fact`, `preference`, `decision`, `constraint`, and `working_note`. Use `preference` for an explicit preference such as "I prefer uv for Python", and `constraint` for a requirement or restriction. Preserve a kind explicitly supplied by the user. Store concise, self-contained `text`. Never store secrets, credentials, private tokens, or transient logs.
 
-Before `revise_memory_entry` or `retire_memory_entry`, read the current entry.
-Pass its exact `citation`; the citation's Memory revision is the concurrency
-check. After a conflict, refresh the current entry and retry once only if the
-user's requested change still applies.
+For `remember I prefer uv for Python`, use `kind: "preference"` and `text: "The user prefers uv for Python."` with the exact resolved Scope or the host's implicitly bound tool.
 
-Automatic hooks attempt bounded context and Source capture; neither substitutes for an explicit Memory save.
+`remember_memory` returns `records` with independent ArtifactRefs. Omit `expected_revision` or pass null; legacy collection revision preconditions are unsupported.
+
+For a requested correction, call `get_artifact`, inspect its `artifact`, and pass its exact `etag` as `replace_artifact`'s `If-Match`. These MCP tools return `{artifact, etag, status_code}`; a conditional 304 has `artifact: null`. Historical `get_artifact_revision` reads return plain Artifact JSON without a current-head ETag. For Atomic content, write `schema`, `kind`, and `text`; `creation` is system-owned merge metadata and must be omitted. Do not replace a stale precondition silently or create a duplicate to bypass it. After a conflict, reread and proceed only if the requested correction still applies.
+
+For a requested removal from normal search, read `get_atomic_memory_state` and call `change_atomic_memory_lifecycle` with the exact ArtifactRef and state_version. This forgets the memory and preserves recoverable history. Use restoration previews/restorations for an explicitly requested recovery; a merged memory can affect its whole merge chain. Legacy `revise_memory_entry` and `retire_memory_entry` are not current MCP operations. Automatic hooks attempt bounded context and Source capture; neither substitutes for an explicit Memory save.
+<!-- POWERCONTEXT-GUIDANCE:END -->

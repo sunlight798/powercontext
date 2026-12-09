@@ -11,12 +11,12 @@ Start with:
 powercontext doctor
 ```
 
-The command checks the package, Server liveness, and Server readiness. It exits with status 1 unless every check is
+The command checks saved agents and their Servers, or the package and Server when no agents are saved. It exits 1 unless every check is
 `ok`; a `degraded` readiness result is usable but is not a complete diagnostic success. Add `--json` for automation;
-the top-level result and every check include `ok` and `status`. Check optional host integrations separately:
+JSON includes the overall `ok` result and individual diagnostic statuses. Select host integrations explicitly:
 
 ```bash
-powercontext doctor integrations
+powercontext doctor codex dsh
 powercontext doctor codex
 powercontext doctor claude-code
 powercontext doctor dsh
@@ -26,9 +26,9 @@ powercontext doctor pi
 powercontext doctor hermes
 ```
 
-`doctor integrations` prints every first-class host. A host whose CLI is not on PATH is `missing` and does not fail
-the command. A present host that is broken still exits 1. Single-host commands such as `doctor codex` stay fail-closed
-when that CLI is missing.
+`doctor` checks saved agent connections by default, falling back to package and Server checks when none are saved.
+Explicit names select the agents to check. A missing required CLI or unhealthy agent makes the command exit 1;
+other selected agents still receive their own results.
 
 ## Installation cannot read the Git URL
 
@@ -60,7 +60,7 @@ command -v hermes
 Add the uv tool bin directory to `PATH` if needed. `powercontext setup codex`, `powercontext setup claude-code`,
 `powercontext setup dsh`, `powercontext setup openclaw`, `powercontext setup opencode`, `powercontext setup pi`, and
 `powercontext setup hermes` report an error rather than attempting installation when the host CLI is unavailable.
-`powercontext setup select` installs only the hosts you choose. A selected host that is missing still fails that row
+`powercontext setup codex dsh` installs only the hosts you choose. A selected host that is missing still fails that row
 and does not block the other selected hosts. An unselected host is skipped even if its CLI is on `PATH`.
 
 ## The plugin is missing or stale
@@ -135,9 +135,20 @@ powercontext --server-url http://127.0.0.1:9000 ready
 ```
 
 The bundled Codex and Claude Code plugins and Pi package use port 8000 by default. A liveness failure means the process
-cannot answer health requests, so readiness is not checked. `not_ready` with HTTP 503 means the Runtime or database cannot accept work.
-`degraded` with HTTP 200 means a configured inference capability failed while database-backed operations remain
-available. Human and JSON output retain the Server's individual check statuses.
+could not answer the probe successfully, so the diagnostic skips readiness. A request that reaches the
+`/health/live` handler returns HTTP 200 with `status: ok`. At the HTTP concurrency limit the API can return 503
+with `error.code: server_overloaded` before either health handler runs.
+
+For a readiness response with `503 / not_ready`, inspect `checks.runtime`,
+`checks.database`, `checks.authentication_provider`, and `checks.access_provider` for the failing required check.
+
+For `200 / degraded`, inspect the configured `inference.*` checks and `checks.artifact_processing_supervisor`.
+A degraded local Supervisor can delay new artifacts while the API continues to serve published ones. Look at
+`checks["artifact_processing.<family>"]` to locate the affected families. These entries provide diagnostic detail.
+After losing leadership, a standby can retain a family's `degraded` status while the top-level status is `ready`.
+On both 200 and 503 responses, scripts can identify a degraded Supervisor by reading
+`checks.artifact_processing_supervisor` when present. Overload, an unbound Runtime, or a failed Runtime probe can
+leave this check absent. Record the Supervisor as unobserved in that case and keep the API's 503 alert active.
 
 Automation should not check only the exit code of `powercontext ready`: when the Server returns HTTP 200 with
 `degraded`, the `ready` command can still exit 0. Check the top-level JSON `status` instead:
@@ -182,10 +193,8 @@ See [Server authentication and permissions](configuration.md#server) for Princip
 ## Local tracing examples and existing Server configuration
 
 The local Phoenix and Langfuse tracing examples are written for an isolated test instance and default to loopback
-addresses. Whether the Dashboard is enabled depends on the installed version and effective configuration. In newer
-versions, a personal Dashboard requires `ACCESS_MODE=enforced` and a valid `AUTH_TOKEN`; if startup reports
-`DASHBOARD_ENABLED requires ACCESS_MODE=enforced and AUTH_TOKEN`, complete the authentication configuration or disable
-the Dashboard in the isolated local test instance.
+addresses. Dashboard follows the Server access mode: local access with `ACCESS_MODE=disabled` requires no token and
+leaves `AUTH_TOKEN` unset; `ACCESS_MODE=enforced` requires a valid static token.
 
 When an existing Server already uses static Bearer authentication, keep its authentication configuration while adding
 tracing. If you also enable the Dashboard, use the same static Bearer configuration:
@@ -261,15 +270,17 @@ so the previous database remains available for recovery:
    Because `pc_scopes.parent_scope_id` is self-referential, keep ancestor Scope rows before their descendants in the
    exported `pc_scopes` data.
    If the source predates the three Skill lifecycle tables (`pc_skill_packages`, `pc_agent_skill_targets`, and
-   `pc_skill_publications`), the Profile tables, `pc_topic_memory_work_budgets`, or
-   `pc_receipt_migration_review`, remove the absent tables from their respective layers.
+   `pc_skill_publications`), the Profile tables, `pc_topic_memory_work_budgets`, `pc_topic_memory_work_blocks`,
+   `pc_recall_effort_daily`, `pc_receipt_migration_review`, `pc_context_bootstrap_receipts`,
+   `pc_decision_observations`, or `pc_artifact_source_locators`, remove the absent tables from their respective layers.
    When a work-budget table exists, restore it together with Cursors so failure allowances survive the migration.
+   Restore work-attempt records as well to preserve block identities, diagnostics and accepted retry receipts.
 
    Layer 1 contains parents and tables without foreign keys:
 
    ```bash
    obloader <connection-options> -D <new-database> --csv \
-      --table 'pc_scopes,pc_source_journal_heads,pc_sources,pc_artifacts,pc_source_cursors,pc_artifact_processing_leases,pc_artifact_processing_binding_states,pc_artifact_processing_pending,pc_artifact_processing_auto_wave_targets,pc_artifact_processing_sequences,pc_artifact_processing_intents,pc_topic_memory_processing_targets,pc_artifact_processing_schema,pc_artifact_processing_migration_receipts,pc_topic_memory_work_budgets,pc_topic_memory_retrieval_shape,pc_connector_checkpoints,pc_source_definition_manifests,pc_external_skill_registrations,pc_skill_packages,pc_agent_skill_targets,pc_skill_publications,pc_model_usage_daily,pc_recall_token_daily,pc_receipt_migration_review' \
+     --table 'pc_scopes,pc_source_journal_heads,pc_sources,pc_context_prepare_diagnostics,pc_artifacts,pc_portable_restore_receipts,pc_source_cursors,pc_memory_source_windows,pc_artifact_processing_leases,pc_artifact_processing_binding_states,pc_artifact_processing_pending,pc_artifact_processing_auto_wave_targets,pc_artifact_processing_sequences,pc_artifact_processing_intents,pc_topic_memory_processing_targets,pc_artifact_processing_schema,pc_artifact_processing_migration_receipts,pc_topic_memory_work_budgets,pc_topic_memory_work_blocks,pc_topic_memory_retrieval_shape,pc_connector_checkpoints,pc_source_definition_manifests,pc_source_runners,pc_source_collect_targets,pc_external_skill_registrations,pc_skill_packages,pc_agent_skill_targets,pc_skill_publications,pc_model_usage_daily,pc_recall_token_daily,pc_recall_effort_daily,pc_receipt_migration_review,pc_decision_observations,pc_lexical_projection_versions' \
      -f <export-directory>
    ```
 
@@ -277,7 +288,7 @@ so the previous database remains available for recovery:
 
    ```bash
    obloader <connection-options> -D <new-database> --csv \
-     --table 'pc_dream_runs,pc_scope_context_references,pc_scope_external_references,pc_scope_creation_requests,pc_scope_settings,pc_scope_bindings,pc_artifact_heads,pc_artifact_lineage_sources,pc_artifact_lineage_artifacts,pc_artifact_publications,pc_artifact_candidate_versions,pc_topic_memory_revision_publications,pc_memory_entry_versions' \
+     --table 'pc_dream_runs,pc_context_bootstrap_receipts,pc_scope_context_references,pc_scope_external_references,pc_scope_creation_requests,pc_scope_settings,pc_scope_bindings,pc_artifact_handles,pc_artifact_heads,pc_artifact_lineage_sources,pc_artifact_lineage_artifacts,pc_artifact_publications,pc_candidate_versions,pc_topic_memory_revision_publications,pc_memory_entry_versions' \
      -f <export-directory>
    ```
 
@@ -285,11 +296,11 @@ so the previous database remains available for recovery:
 
    ```bash
    obloader <connection-options> -D <new-database> --csv \
-      --table 'pc_artifact_candidate_heads,pc_topic_memory_active_topics,pc_topic_memory_active_chunks,pc_memory_entry_heads,pc_artifact_tags,pc_recurrence_match,pc_recurrence_observation' \
+      --table 'pc_artifact_source_locators,pc_candidate_heads,pc_topic_memory_active_topics,pc_topic_memory_active_chunks,pc_memory_entry_heads,pc_artifact_tags,pc_recurrence_match,pc_recurrence_observation' \
      -f <export-directory>
    ```
 
-   After Layer 3 completes successfully, import Profile policy in Layer 4:
+   After Layer 3 completes successfully, import Profile policy and Artifact search projections in Layer 4:
 
    ```bash
    obloader <connection-options> -D <new-database> --csv \
@@ -317,8 +328,8 @@ credentials and endpoints that can be validated only by sending a request, inclu
 provider's API prefix. Stable statuses are `ready`, `unavailable`, `timeout`, and `misconfigured`; responses never
 include credentials, provider response bodies, or configured URLs.
 
-An inference failure makes overall readiness `degraded` with HTTP 200 instead of removing the whole Server from
-traffic. `ready` and `misconfigured` results are cached for 300 seconds; temporary `timeout` and `unavailable` results
+When the required checks pass, an inference failure yields HTTP 200 with `status: degraded`.
+`ready` and `misconfigured` results are cached for 300 seconds; temporary `timeout` and `unavailable` results
 are retried after 30 seconds. Concurrent health requests share one refresh. Restart the Server to apply corrected
 static configuration immediately, or wait for the cached result to expire.
 
@@ -358,7 +369,9 @@ content-free JSON event such as:
 The stable outcomes remain distinct: `authentication_failed`, `version_mismatch`, `server_unavailable`, and
 `invalid_response`. Diagnostics never include prompts, recalled content, scopes, URLs, credentials, response bodies,
 or exception text. Repeated outcomes are deduplicated within one invocation and throttled for 60 seconds using local
-state shared across hook processes; a diagnostic failure never changes the host task result.
+state shared across hook processes; a diagnostic failure never changes the host task result. The Codex and Claude
+Code `SessionStart` hooks write their failures only to stderr for local debugging, so those failures do not count
+toward the throttle.
 
 Bub is not included in this first host-diagnostic slice. Its integration will be qualified separately when its host
 diagnostic channel and native lifecycle behavior are specified.
@@ -373,10 +386,12 @@ database is reopened automatically.
 
 For failures, inspect the Hook's top-level `systemMessage`; its value is the single-line JSON event. `empty` means the
 Runtime prepared no context for this turn and remains a local diagnostic rather than a host warning.
-`version_mismatch` means the installed plugin expects
-`POST /v1/context/prepare` but the Server does not provide it—reinstall the plugin and tool from the same ref, then
-restart the Server. `server_unavailable` and `invalid_response` distinguish transport and contract failures. These
-events intentionally omit the query and prepared content.
+`version_mismatch` means the Server does not provide a route the installed plugin requires:
+`POST /v1/context/prepare` for a `context_prepare` event or `POST /v1/scope-bindings/resolve` for a `scope_resolve`
+event. Reinstall the plugin and tool from the same ref, then restart the Server. `server_unavailable` and
+`invalid_response` distinguish transport and contract failures; a `scope_resolve` event with
+`error_code: scope_not_found` means the configured Scope does not exist or no binding resolves. These events
+intentionally omit the query and prepared content.
 
 Run `powercontext capabilities` and confirm that `powercontext.prepared-context.v1` appears under Context
 versions.
@@ -398,24 +413,30 @@ contract as Codex, with component `powercontext.claude_code.recall`:
 | Outcome | Action |
 | --- | --- |
 | `empty` | No relevant Memory was prepared; no action is required |
-| `authentication_failed` | Export the complete `POWERCONTEXT_CLAUDE_AUTHORIZATION` header before starting Claude Code |
+| `authentication_failed` | Rerun setup with the complete `POWERCONTEXT_CLAUDE_AUTHORIZATION` header, or export it before starting Claude Code |
 | `version_mismatch` | Install the package and plugin from the same ref, then restart both processes |
 | `server_unavailable` | Start the Server or correct `POWERCONTEXT_CLAUDE_SERVER_URL` |
-| `invalid_response` | Check for a proxy, redirect, incompatible schema, malformed JSON, or an oversized response |
+| `invalid_response` | Check for a proxy, redirect, incompatible schema, malformed JSON, or an oversized response; `error_code: scope_not_found` means the configured Scope does not exist or no binding resolves |
 
 The diagnostics never log the token, query, scope, prepared content, or response body. Prompt capture is independent
-of recall; a capture failure cannot suppress valid context, and a recall failure cannot suppress capture.
+of recall; a capture failure cannot suppress valid context, and a recall failure cannot suppress capture. Both need
+the current Scope, so a `scope_resolve` event means that the prompt was neither recalled nor captured.
 
 ## Claude Code MCP authentication fails
 
-The Hook reads `POWERCONTEXT_CLAUDE_AUTHORIZATION` from the environment that starts Claude Code, and the MCP
-configuration expands the same value into its `Authorization` header. Stop the current process, export the complete
-header, and start it again:
+The Hook and the MCP `headersHelper` read the credential that setup saved for the configured `server_url`. The Hook
+prefers an explicit `POWERCONTEXT_CLAUDE_AUTHORIZATION` in the environment that starts Claude Code; MCP uses that
+value only when no credential is saved for its endpoint, so a token changed only in the environment leaves MCP on the
+old saved token. Save the complete header again, then restart Claude Code:
 
 ```bash
 export POWERCONTEXT_CLAUDE_AUTHORIZATION="Bearer $POWERCONTEXT_LOCAL_TOKEN"
-claude
+powercontext setup claude-code
 ```
+
+A saved credential is not sent when the plugin's `server_url` differs from the URL it was saved for, when the file is
+malformed, when its POSIX permissions allow group or other access, or when the Server uses non-loopback HTTP; MCP then
+sends only the exported value. The helper runs with the `python3` on `PATH`.
 
 Do not add the token to `.mcp.json`, the Server URL, or plugin options. Use `/mcp` after restart to confirm that the
 `powercontext` Server is connected.
@@ -434,3 +455,37 @@ Restart Pi after installing the package or changing `POWERCONTEXT_PI_*` variable
 warning when the Server is unavailable, redirects, times out, or returns an invalid PreparedContext; Pi continues
 without adding context. Restore the Server, then run `powercontext capabilities` and confirm that Context versions lists
 `powercontext.prepared-context.v1`.
+
+## MySQL driver compatibility and binary Source writes
+
+The built-in dependencies constrain PyMySQL to `>=1.2,<1.2.1` while aiomysql 0.3.2 is in use.
+This applies to both OceanBase and embedded seekdb. PyMySQL 1.2.1 and 1.2.2 break aiomysql imports;
+1.2.3 imports successfully but fails when aiomysql encodes bytes, including stored Source payloads.
+Reinstall or synchronize the complete PowerContext dependency set instead of upgrading PyMySQL independently.
+The `database: ready` probe runs `SELECT 1`; it does not verify binary writes or write permissions.
+
+This is a temporary compatibility restriction, not a general recommendation to downgrade PyMySQL.
+[PyMySQL 1.2.1](https://github.com/PyMySQL/PyMySQL/blob/main/CHANGELOG.md) fixes SQL injection involving
+bytes and surrogate-escaped strings with big5, gbk, sjis, cp932, and gb18030. PowerContext requires
+`charset=utf8mb4` for OceanBase and constructs seekdb connections with `utf8mb4`, so these supported
+profiles do not select the affected legacy character sets. This assessment does not cover custom
+connections, session charset changes, or other applications sharing the environment, and is not a
+claim that the older driver is free of other vulnerabilities. Use an isolated environment and retain
+the required charset. Remove this restriction only after the async driver supports the updated
+binary encoding and Source write/read/replay tests pass against both backends.
+
+## Memory extraction repeatedly times out
+
+A generation timeout leaves the Memory Source cursor unchanged. The Memory processor halves the
+failed journal window for the next attempt, down to one position. The reduced limit is stored per
+Scope and survives Worker replacement and Server restart; it never exceeds `SOURCE_WINDOW_LIMIT`
+or an explicit flush limit. Each invocation makes one extraction attempt, so Supervisor backoff and
+Worker deadlines continue to bound retries. The reduction is retained while consuming the backlog
+visible at the timeout and cleared atomically when that backlog is consumed.
+
+The processor never skips failed Sources or acknowledges a failed invocation. A single Source can
+still time out, and an unavailable provider, embedding failure, or hard Worker termination does not
+trigger this generation-timeout recovery. Other Scopes continue independently. Inspect the
+`memory.window_reduced` log event and the provider error; if one Source still fails, adjust the model
+or generation timeout and retry. Keep the Worker timeout above the model request timeout plus
+startup and commit overhead so the processor can record a reduction before the Worker is stopped.

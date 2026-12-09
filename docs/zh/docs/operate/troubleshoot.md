@@ -11,12 +11,12 @@ description: 诊断 PowerContext 安装、Server、数据库和宿主集成问�
 powercontext doctor
 ```
 
-该命令检查安装包、Server liveness 和 Server readiness；只有所有检查均为 `ok` 时才以状态码 0 退出。
-`degraded` 表示仍可使用，但不算完整诊断成功。自动化场景可添加 `--json`，顶层结果和每个检查都会包含
-`ok` 与 `status`。可单独检查可选的宿主集成：
+该命令检查已保存的 Agent 及其 Server；未保存连接时检查安装包和 Server。只有所有检查均为 `ok` 时才以状态码 0 退出。
+`degraded` 表示仍可使用，但不算完整诊断成功。自动化场景可添加 `--json`，查看整体 `ok` 结果
+和各项诊断状态。可显式选择要检查的宿主集成：
 
 ```bash
-powercontext doctor integrations
+powercontext doctor codex dsh
 powercontext doctor codex
 powercontext doctor claude-code
 powercontext doctor dsh
@@ -26,8 +26,8 @@ powercontext doctor pi
 powercontext doctor hermes
 ```
 
-`doctor integrations` 会打印全部一级宿主。CLI 不在 PATH 上时该行是 `missing`，不会让整条命令失败；已安装但异常的
-宿主仍会以状态码 1 退出。单宿主命令（如 `doctor codex`）在该 CLI 缺失时仍然失败。
+`doctor` 默认检查已保存的 Agent 连接，没有已保存连接时检查安装包和 Server。显式名称用于选择检查对象。
+选中的 Agent 缺少必需 CLI 或检查异常时，命令以状态码 1 退出，其余选中 Agent 仍会得到各自结果。
 
 ## 安装时无法读取 Git 地址
 
@@ -59,12 +59,12 @@ command -v hermes
 必要时把 uv tool bin 目录加入 `PATH`。宿主 CLI 不可用时，`powercontext setup codex`、
 `powercontext setup claude-code`、`powercontext setup dsh`、`powercontext setup openclaw`、
 `powercontext setup opencode`、`powercontext setup pi` 和 `powercontext setup hermes` 都会报告错误，而不会尝试安装。
-`powercontext setup select` 只安装你选中的宿主。某个选中宿主未安装时，该行失败，但不会阻塞其余选中项；
+`powercontext setup codex dsh` 只安装你选中的宿主。某个选中宿主未安装时，该行失败，但不会阻塞其余选中项；
 未选中的宿主即使已在 `PATH` 上也不会安装。
 
 ## 插件缺失或版本不一致
 
-先在不涉及 Server 的情况下确认集成故障：
+检查选中的集成及其 Server 连接：
 
 ```bash
 powercontext doctor codex
@@ -131,9 +131,18 @@ powercontext doctor --server-url http://127.0.0.1:9000
 powercontext --server-url http://127.0.0.1:9000 ready
 ```
 
-随附的 Codex 和 Claude Code 插件以及 Pi package 默认使用 8000 端口。liveness 失败表示进程无法响应健康请求，此时不会继续检查
-readiness。HTTP 503 的 `not_ready` 表示 Runtime 或数据库无法接受工作；HTTP 200 的 `degraded` 表示已配置的
-推理能力异常，但数据库操作仍然可用。Human 与 JSON 输出都会保留 Server 返回的各项检查状态。
+随附的 Codex 和 Claude Code 插件以及 Pi package 默认使用 8000 端口。liveness 探测失败时，诊断会跳过 readiness。
+请求到达 `/health/live` 处理函数时返回 HTTP 200 和 `status: ok`。达到 HTTP 并发上限时，
+API 可以在任一健康检查处理函数执行前直接返回 HTTP 503 和 `error.code: server_overloaded`。
+
+就绪检查返回 `503 / not_ready` 时，检查 `checks.runtime`、`checks.database`、`checks.authentication_provider`
+和 `checks.access_provider`，定位失败的必选检查。
+
+遇到 `200 / degraded` 时，检查已配置的 `inference.*` 和 `checks.artifact_processing_supervisor`。本地 Supervisor
+降级可能使新 Artifact 生成延迟，API 仍可提供已发布的 Artifact。通过 `checks["artifact_processing.<family>"]`
+可定位受影响的 family。这些条目用于诊断。实例失去领导权进入 standby 后，某个 family 可能保留 `degraded`，同时顶层状态为
+`ready`。监控脚本收到 200 或 503 时，若存在 `checks.artifact_processing_supervisor`，可根据其值判断 Supervisor 是否降级。
+HTTP 过载、Runtime 未绑定或 Runtime 探测异常时，响应可能缺少此项。此时将 Supervisor 记为未观测，并保留 API 的 503 告警。
 
 自动化部署不能只检查 `powercontext ready` 的进程退出码：Server 返回 HTTP 200 的 `degraded` 时，`ready` 命令仍可能以
 状态码 0 退出。请使用 JSON 输出检查顶层 `status` 是否为 `ready`：
@@ -178,16 +187,15 @@ Principal、Access Control 和 Bearer token 的配置方式见[Server 鉴权与�
 ## 本地 tracing 示例与已有 Server 配置冲突
 
 Phoenix 和 Langfuse 文档中的本地 tracing 示例按独立测试实例编写，默认使用 loopback 地址。
-实际是否启用 Dashboard 以所安装版本和生效配置为准。新版本的个人 Dashboard 要求 `ACCESS_MODE=enforced` 和有效
-`AUTH_TOKEN`；如果启动报 `DASHBOARD_ENABLED requires ACCESS_MODE=enforced and AUTH_TOKEN`，请补齐鉴权配置，
-或在独立的本机测试实例中关闭 Dashboard。
+Dashboard 遵循 Server 的访问模式：本地使用 `ACCESS_MODE=disabled` 时无需 token，也不设置 `AUTH_TOKEN`；
+`ACCESS_MODE=enforced` 时需要有效的静态 token。
 
 已有 Server 启用了静态 Bearer 鉴权时，应保留对应配置。下面是同时启用 Dashboard 的示例：
 
 ```dotenv
 POWERCONTEXT_SERVER_DASHBOARD_ENABLED=true
 POWERCONTEXT_SERVER_ACCESS_MODE=enforced
-POWERCONTEXT_SERVER_AUTH_TOKEN=<有效 token>
+POWERCONTEXT_SERVER_AUTH_TOKEN=<valid-token>
 ```
 
 已有 Server 接入 Phoenix 或 Langfuse 时，应继续使用该 Server 原有的鉴权配置，不要通过清除鉴权环境变量来绕过
@@ -251,16 +259,17 @@ collation，但不会包含数据库 URL 或凭据。
    删除它。由于 `pc_scopes.parent_scope_id` 自引用 `pc_scopes`，导出的 `pc_scopes` 数据必须让祖先 Scope 记录排在
    后代记录之前。
    源数据库早于三张 Skill 生命周期表（`pc_skill_packages`、`pc_agent_skill_targets` 和
-   `pc_skill_publications`）、Profile 表或 `pc_receipt_migration_review` 时，应从对应层删除缺失的表。
-
-   旧版本没有 `pc_topic_memory_work_budgets` 时可从清单移除该表；若该表存在，必须与 Cursor 一起恢复，
-   保留已消耗的失败额度，避免迁移后重置累计成本。
+   `pc_skill_publications`）、Profile 表、`pc_topic_memory_work_budgets`、`pc_topic_memory_work_blocks`、
+   `pc_recall_effort_daily`、`pc_receipt_migration_review`、`pc_context_bootstrap_receipts` 或
+   `pc_decision_observations` 或 `pc_artifact_source_locators` 时，应从对应层删除缺失的表。
+   如果存在 work-budget 表，必须与 Cursor 一起恢复，保留已消耗的失败额度，避免迁移后重置累计成本。
+   work-attempt 表也应一起恢复，保留阻塞身份、诊断信息与已接受的重试回执。
 
    第 1 层包含父表和无外键的表：
 
    ```bash
    obloader <connection-options> -D <new-database> --csv \
-      --table 'pc_scopes,pc_source_journal_heads,pc_sources,pc_artifacts,pc_source_cursors,pc_artifact_processing_leases,pc_artifact_processing_binding_states,pc_artifact_processing_pending,pc_artifact_processing_auto_wave_targets,pc_artifact_processing_sequences,pc_artifact_processing_intents,pc_topic_memory_processing_targets,pc_artifact_processing_schema,pc_artifact_processing_migration_receipts,pc_topic_memory_work_budgets,pc_topic_memory_retrieval_shape,pc_connector_checkpoints,pc_source_definition_manifests,pc_external_skill_registrations,pc_skill_packages,pc_agent_skill_targets,pc_skill_publications,pc_model_usage_daily,pc_recall_token_daily,pc_receipt_migration_review' \
+     --table 'pc_scopes,pc_source_journal_heads,pc_sources,pc_context_prepare_diagnostics,pc_artifacts,pc_portable_restore_receipts,pc_source_cursors,pc_memory_source_windows,pc_artifact_processing_leases,pc_artifact_processing_binding_states,pc_artifact_processing_pending,pc_artifact_processing_auto_wave_targets,pc_artifact_processing_sequences,pc_artifact_processing_intents,pc_topic_memory_processing_targets,pc_artifact_processing_schema,pc_artifact_processing_migration_receipts,pc_topic_memory_work_budgets,pc_topic_memory_work_blocks,pc_topic_memory_retrieval_shape,pc_connector_checkpoints,pc_source_definition_manifests,pc_source_runners,pc_source_collect_targets,pc_external_skill_registrations,pc_skill_packages,pc_agent_skill_targets,pc_skill_publications,pc_model_usage_daily,pc_recall_token_daily,pc_recall_effort_daily,pc_receipt_migration_review,pc_decision_observations,pc_lexical_projection_versions' \
      -f <export-directory>
    ```
 
@@ -268,7 +277,7 @@ collation，但不会包含数据库 URL 或凭据。
 
    ```bash
    obloader <connection-options> -D <new-database> --csv \
-     --table 'pc_dream_runs,pc_scope_context_references,pc_scope_external_references,pc_scope_creation_requests,pc_scope_settings,pc_scope_bindings,pc_artifact_heads,pc_artifact_lineage_sources,pc_artifact_lineage_artifacts,pc_artifact_publications,pc_artifact_candidate_versions,pc_topic_memory_revision_publications,pc_memory_entry_versions' \
+     --table 'pc_dream_runs,pc_context_bootstrap_receipts,pc_scope_context_references,pc_scope_external_references,pc_scope_creation_requests,pc_scope_settings,pc_scope_bindings,pc_artifact_handles,pc_artifact_heads,pc_artifact_lineage_sources,pc_artifact_lineage_artifacts,pc_artifact_publications,pc_candidate_versions,pc_topic_memory_revision_publications,pc_memory_entry_versions' \
      -f <export-directory>
    ```
 
@@ -276,11 +285,11 @@ collation，但不会包含数据库 URL 或凭据。
 
    ```bash
    obloader <connection-options> -D <new-database> --csv \
-      --table 'pc_artifact_candidate_heads,pc_topic_memory_active_topics,pc_topic_memory_active_chunks,pc_memory_entry_heads,pc_artifact_tags,pc_recurrence_match,pc_recurrence_observation' \
+      --table 'pc_artifact_source_locators,pc_candidate_heads,pc_topic_memory_active_topics,pc_topic_memory_active_chunks,pc_memory_entry_heads,pc_artifact_tags,pc_recurrence_match,pc_recurrence_observation' \
      -f <export-directory>
    ```
 
-   第 3 层成功完成后，导入第 4 层中的 Profile Policy：
+   第 3 层成功完成后，导入第 4 层中的 Profile Policy 和 Artifact 检索投影：
 
    ```bash
    obloader <connection-options> -D <new-database> --csv \
@@ -304,7 +313,7 @@ collation，但不会包含数据库 URL 或凭据。
 实际请求时才能确认的凭据或 endpoint 问题，包括 base URL 遗漏 provider API 前缀。稳定状态包括 `ready`、
 `unavailable`、`timeout` 和 `misconfigured`；响应不会包含凭据、provider 响应正文或已配置 URL。
 
-推理检查失败时，overall readiness 为 HTTP 200 的 `degraded`，不会使整个 Server 退出流量。`ready` 和
+必选检查通过时，推理检查失败会返回 HTTP 200 和 `status: degraded`。`ready` 和
 `misconfigured` 会缓存 300 秒；临时的 `timeout` 和 `unavailable` 会在 30 秒后重试。并发健康请求共用同一次
 刷新。修改静态配置后如需立即检查，请重启 Server；否则等待缓存过期。
 
@@ -341,7 +350,8 @@ Codex、Claude Code、DSH、OpenClaw、Pi 和 Hermes 集成都遵循 fail-open�
 
 稳定的 outcome 仍然彼此区分：`authentication_failed`、`version_mismatch`、`server_unavailable` 和
 `invalid_response`。诊断不会包含 prompt、召回内容、scope、URL、凭据、响应正文或异常文本。同一次调用内的
-相同 outcome 会去重，跨 Hook 进程会使用本地状态限流 60 秒；诊断失败不会改变宿主任务结果。
+相同 outcome 会去重，跨 Hook 进程会使用本地状态限流 60 秒；诊断失败不会改变宿主任务结果。Codex 和 Claude Code
+的 `SessionStart` Hook 只把失败写到 stderr 供本地调试，因此这些失败不计入限流。
 
 Bub 不包含在本次第一阶段的宿主诊断切片中。待其宿主诊断通道和原生生命周期行为单独明确并完成支持验证后再纳入。
 
@@ -354,9 +364,11 @@ Bub 不包含在本次第一阶段的宿主诊断切片中。待其宿主诊断�
 
 对于故障，查看 Hook 顶层 `systemMessage` 中的单行 JSON 事件。`empty` 表示 Runtime 没有为本轮准备上下文，
 它仍是本地诊断，不作为宿主 warning。`version_mismatch`
-表示已安装插件要求 `POST /v1/context/prepare`，但 Server 尚未提供该接口；请从同一个 ref 重新安装插件和工具
-并重启 Server。`server_unavailable` 和 `invalid_response` 分别表示传输与 contract 问题。诊断事件会刻意
-省略 query 与准备好的上下文正文。
+表示 Server 没有提供已安装插件需要的接口：`context_prepare` 事件对应 `POST /v1/context/prepare`，`scope_resolve`
+事件对应 `POST /v1/scope-bindings/resolve`。请从同一个 ref 重新安装插件和工具并重启 Server。
+`server_unavailable` 和 `invalid_response` 分别表示传输与 contract 问题；`scope_resolve` 事件带有
+`error_code: scope_not_found` 时，表示配置的 Scope 不存在或没有可解析的绑定。诊断事件会刻意省略 query 与准备好的
+上下文正文。
 
 执行 `powercontext capabilities`，确认 Context versions 中包含
 `powercontext.prepared-context.v1`。
@@ -377,23 +389,28 @@ component 为 `powercontext.claude_code.recall`：
 | Outcome | 处理方式 |
 | --- | --- |
 | `empty` | 没有准备出相关 Memory，无需处理 |
-| `authentication_failed` | 启动 Claude Code 前导出完整的 `POWERCONTEXT_CLAUDE_AUTHORIZATION` header |
+| `authentication_failed` | 用完整的 `POWERCONTEXT_CLAUDE_AUTHORIZATION` header 重新运行 setup，或在启动 Claude Code 前导出它 |
 | `version_mismatch` | 从同一个 ref 安装 package 和插件，再重启两个进程 |
 | `server_unavailable` | 启动 Server，或修正 `POWERCONTEXT_CLAUDE_SERVER_URL` |
-| `invalid_response` | 检查 proxy、redirect、不兼容 schema、错误 JSON 或超大响应 |
+| `invalid_response` | 检查 proxy、redirect、不兼容 schema、错误 JSON 或超大响应；`error_code: scope_not_found` 表示配置的 Scope 不存在或没有可解析的绑定 |
 
 诊断不会记录 token、query、scope、Prepared Context 正文或响应正文。Prompt 采集与召回彼此独立：采集失败
-不会抑制有效上下文，召回失败也不会抑制采集。
+不会抑制有效上下文，召回失败也不会抑制采集。两者都依赖当前 Scope，因此 `scope_resolve` 事件表示该 prompt
+既没有召回也没有采集。
 
 ## Claude Code MCP 认证失败
 
-Hook 从启动 Claude Code 的进程环境读取 `POWERCONTEXT_CLAUDE_AUTHORIZATION`，MCP 配置则把同一个值展开到
-`Authorization` header。停止当前进程，导出完整 header，再重新启动：
+Hook 与 MCP `headersHelper` 读取 setup 为已配置 `server_url` 保存的凭据。Hook 优先使用启动 Claude Code 的进程
+环境中显式的 `POWERCONTEXT_CLAUDE_AUTHORIZATION`；MCP 只在其 endpoint 没有已保存凭据时使用该值，因此只在环境中
+修改 token 时，MCP 仍会使用旧的已保存 token。重新保存完整 header，再重启 Claude Code：
 
 ```bash
 export POWERCONTEXT_CLAUDE_AUTHORIZATION="Bearer $POWERCONTEXT_LOCAL_TOKEN"
-claude
+powercontext setup claude-code
 ```
+
+插件的 `server_url` 与保存时的 URL 不同、文件格式错误、POSIX 权限允许 group 或 other 访问，或 Server 使用非环回
+HTTP 时，不会发送已保存的凭据；此时 MCP 只发送导出的值。helper 使用 `PATH` 中的 `python3` 运行。
 
 不要把 token 加入 `.mcp.json`、Server URL 或插件选项。重启后使用 `/mcp` 确认 `powercontext` Server 已连接。
 
@@ -410,3 +427,30 @@ powercontext doctor
 Server。召回会正常降级，并在 Server 不可用、重定向、超时或返回无效 PreparedContext 时通过宿主终端输出无内容
 warning；Pi 会继续运行且不添加上下文。恢复 Server 后，运行 `powercontext capabilities`，确认 Context versions 中包含
 `powercontext.prepared-context.v1`。
+
+## MySQL 驱动兼容性与 Source 二进制写入
+
+在使用 aiomysql 0.3.2 时，内置依赖将 PyMySQL 限制为 `>=1.2,<1.2.1`，同时覆盖 OceanBase 和内嵌 seekdb。
+PyMySQL 1.2.1、1.2.2 会导致 aiomysql 导入失败；1.2.3 虽然能够导入，但编码 bytes 时仍会失败，
+包括 Source 持久化载荷。请重新安装或同步完整的 PowerContext 依赖集，不要单独升级 PyMySQL。
+`database: ready` 探针执行的是 `SELECT 1`，不验证二进制写入或写权限。
+
+这是一项临时兼容约束，不是通用的 PyMySQL 降级建议。
+[PyMySQL 1.2.1](https://github.com/PyMySQL/PyMySQL/blob/main/CHANGELOG.md) 修复了 bytes 和使用 surrogateescape
+解码的字符串在 big5、gbk、sjis、cp932、gb18030 字符集下的 SQL 注入问题。PowerContext 要求 OceanBase
+使用 `charset=utf8mb4`，并固定以 `utf8mb4` 创建 seekdb 连接，因此这两种受支持的配置不会选择上述旧字符集。
+此评估不覆盖自定义连接、会话字符集变更或共用环境中的其他应用，也不代表旧驱动不存在其他漏洞。
+请使用隔离环境并保留要求的字符集。解除版本限制前，需要异步驱动适配新的二进制编码，并在两种后端上通过
+Source 写入、读取和幂等重放测试。
+
+## Memory 提取持续超时
+
+生成超时不会推进 Memory 的 Source 游标。Memory 处理器会将失败的日志窗口减半，供下一次尝试使用，
+最小为一个日志位置。缩小后的上限按 Scope 持久化，跨 Worker 更换和 Server 重启保留，且不会超过
+`SOURCE_WINDOW_LIMIT` 或显式 flush 的 limit。每次调用只尝试一次提取，仍受 Supervisor 退避和 Worker
+截止时间约束。缩窗上限在处理超时时已可见的积压期间保留，并在积压消费完成时随业务提交原子清除。
+
+处理器不会跳过失败的 Source，也不会确认失败调用。单条 Source 仍可能超时；服务不可用、Embedding 失败
+或 Worker 被强制终止不会触发这一生成超时恢复策略。其他 Scope 可以独立继续。请检查
+`memory.window_reduced` 日志事件及模型错误；如果单条仍失败，可调整模型或生成超时后重试。
+Worker 超时应大于模型请求超时与启动、提交开销之和，让处理器能在 Worker 被终止前记录缩窗结果。

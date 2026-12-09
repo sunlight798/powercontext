@@ -140,20 +140,66 @@ describe("PowerContext tools", () => {
     expect(result.details).toMatchObject({ path: "", unavailable: true });
   });
 
+  it.each([
+    ["ASCII", "a".repeat(24_005)],
+    ["Chinese", "中".repeat(12_001)],
+    ["emoji across the excerpt boundary", "a" + "🙂".repeat(6_001)],
+  ])("resumes a long %s line without dropping content", async (_name, line) => {
+    const reference = { family: "atomic-memory" as const, artifact_id: "artifact-1", revision: 1 };
+    const path = encodeCitation(reference);
+    const context = {
+      agentId: "main",
+      sessionKey: "agent:main:telegram:direct:user-1",
+    } as OpenClawPluginToolContext;
+    const client = {
+      async post() {
+        return { scope_id: "scp_default" };
+      },
+      async get() {
+        return { ...reference, scope_id: "scp_default", content: { text: line + "\nline 2" } };
+      },
+    } as unknown as PowerContextClient;
+    const tool = createMemoryGetTool(context, {
+      client,
+      getConfig: () => resolvePowerContextConfig(undefined, { endpoint: "https://powercontext.test" }),
+      isPrivateSession: () => true,
+    })!;
+    const read = async (from: number, offset?: number) => {
+      const result = await tool.execute("read", { path, from, lines: 1, offset });
+      return result.details as { text: string; from: number; nextFrom?: number; nextOffset?: number; truncated?: boolean };
+    };
+
+    let page = await read(1);
+    let text = "";
+    expect(page.truncated).toBe(true);
+    expect(page.nextOffset).toBeGreaterThan(0);
+    for (let i = 0; i < 3; i++) {
+      expect(page.text.length).toBeLessThanOrEqual(12_000);
+      expect(page.text).not.toMatch(/[\uD800-\uDFFF]/u);
+      text += page.text;
+      if (page.nextOffset === undefined) break;
+      expect(page.nextOffset).toBe(text.length);
+      expect(page.nextFrom).toBeUndefined();
+      page = await read(page.from, page.nextOffset);
+    }
+    expect(text).toBe(line);
+    expect(page.nextOffset).toBeUndefined();
+    expect(page.nextFrom).toBe(2);
+    const last = await read(page.nextFrom!);
+    expect(text + "\n" + last.text).toBe(line + "\nline 2");
+    expect(last.truncated).toBeUndefined();
+  });
+
   it("preserves direct 404, 409, and 422 domain results", async () => {
     const context = {
       agentId: "main",
       sessionKey: "agent:main:telegram:direct:user-1",
     } as OpenClawPluginToolContext;
-    const citation = encodeCitation({
-      memory_ref: { family: "memory", artifact_id: "artifact-1", revision: 1 },
-      entry_id: "entry-1",
-      entry_version_id: "version-1",
-    });
+    const citation = encodeCitation({ family: "atomic-memory", artifact_id: "artifact-1", revision: 1 });
     const config = () => resolvePowerContextConfig(undefined, { endpoint: "https://powercontext.test" });
     const domainClient = (status: number) => ({
       async post() {
-        throw new PowerContextRequestError("/v1/memory/entries/get", "domain error", status);
+        throw new PowerContextRequestError("/v1/scope-bindings/resolve", "domain error", status);
       },
     }) as unknown as PowerContextClient;
 
@@ -165,11 +211,14 @@ describe("PowerContext tools", () => {
     expect(notFound.details).toMatchObject({ path: citation, text: "", status: "not_found", code: "not_found" });
     expect(notFound.details).not.toHaveProperty("unavailable");
 
+    const atomicCitation = encodeCitation({
+      artifact: { family: "atomic-memory", artifact_id: "artifact-1", revision: 1 }, state_version: 0,
+    });
     const conflict = await createMemoryReviseTool(context, {
       client: domainClient(409),
       getConfig: config,
       isPrivateSession: () => true,
-    })!.execute("call-2", { citation, text: "new text", kind: "fact" });
+    })!.execute("call-2", { citation: atomicCitation, text: "new text", kind: "fact" });
     expect(conflict.details).toMatchObject({ status: "conflict", code: "conflict" });
 
     const invalidRequest = await createMemoryStoreTool(context, {
@@ -189,8 +238,11 @@ describe("PowerContext tools", () => {
           return { scope_id: "scp_resolved" } as T;
         }
         return {
-          memory: { family: "memory", artifact_id: "artifact-1", revision: 1 },
-          entry: null,
+          changed: true,
+          records: [{
+            artifact: { family: "atomic-memory", artifact_id: "artifact-1", revision: 1 },
+            state: "active", state_version: 0, merged_into_id: null, kind: "fact", text: "durable fact",
+          }],
         } as T;
       },
     } as unknown as PowerContextClient;
@@ -207,11 +259,30 @@ describe("PowerContext tools", () => {
 
     const result = await createMemoryStoreTool(context, deps)!.execute("call-1", { text: "durable fact" });
 
-    expect(result.details).toMatchObject({ status: "stored", revision: 1 });
+    expect(result.details).toMatchObject({
+      status: "stored", changed: true,
+      records: [{ artifact: { family: "atomic-memory", artifact_id: "artifact-1", revision: 1 }, state_version: 0 }],
+    });
     expect(requests.map((request) => request.path)).toEqual([
       "/v1/scope-bindings/resolve",
       "/v1/memory/remember",
     ]);
     expect(requests[1].body).toMatchObject({ scope_id: "scp_resolved", text: "durable fact" });
   });
+});
+
+
+it("preserves legacy Memory rejection and replaces retry advice with recovery", async () => {
+  const client = { async post() {
+    throw new PowerContextRequestError("/v1/memory/remember", "private-response-marker", 422,
+      "legacy_memory_operation_unsupported");
+  } } as unknown as PowerContextClient;
+  const tool = createMemoryStoreTool({ agentId: "main", sessionKey: "session" } as OpenClawPluginToolContext, {
+    client, getConfig: () => resolvePowerContextConfig(undefined, { endpoint: "https://powercontext.test" }),
+    isPrivateSession: () => true,
+  });
+  const result = await tool!.execute("call-legacy", { text: "fact", kind: "fact" });
+  expect(result.details).toMatchObject({ code: "legacy_memory_operation_unsupported",
+    action: expect.stringContaining("powercontext setup openclaw") });
+  expect(JSON.stringify(result)).not.toContain("private-response-marker");
 });

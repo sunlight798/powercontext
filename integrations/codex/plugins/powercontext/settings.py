@@ -24,7 +24,9 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from powercontext_client_config import parse_boolean, resolve_allow_insecure_http
+from powercontext_lifecycle.client_config import parse_boolean, resolve_allow_insecure_http
+from powercontext_lifecycle.scope_binding import ScopeBindingSettings
+from powercontext_lifecycle.user_prompt_submit import PromptSettings
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
@@ -44,9 +46,10 @@ def _is_loopback_host(host: str) -> bool:
     if normalized in _LOOPBACK_HOSTS:
         return True
     try:
-        return ipaddress.ip_address(normalized).is_loopback
+        address = ipaddress.ip_address(normalized)
     except ValueError:
         return False
+    return address.is_loopback and getattr(address, "ipv4_mapped", None) is None
 
 
 class _McpEndpoint(BaseModel):
@@ -56,6 +59,7 @@ class _McpEndpoint(BaseModel):
     url: str
     required: bool
     env_http_headers: dict[str, str]
+    http_headers_helper: str | None = None
 
     @model_validator(mode="after")
     def validate_url(self) -> _McpEndpoint:
@@ -75,6 +79,23 @@ class _McpConfiguration(BaseModel):
         if set(self.mcp_servers) != {"powercontext"}:
             raise ValueError("MCP configuration must define only the PowerContext server")  # noqa: TRY003
         return self
+
+
+class BootstrapHandoff(BaseModel):
+    """One explicitly selected exact committed Handoff."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    family: Literal["handoff"] = "handoff"
+    artifact_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(ge=1)
+
+    @field_validator("artifact_id")
+    @classmethod
+    def validate_artifact_id(cls, value: str) -> str:
+        if value != value.strip() or not value.isascii() or not value.isprintable():
+            raise ValueError("bootstrap Handoff identity must be printable ASCII")  # noqa: TRY003
+        return value
 
 
 class _McpEndpointSettingsSource(PydanticBaseSettingsSource):
@@ -121,10 +142,15 @@ class CodexPluginSettings(BaseSettings):
     authorization: SecretStr | None = Field(default=None, repr=False)
     scope_id: str | None = None
     context_assembly: dict[str, Any] | None = None
+    bootstrap_context: bool = False
+    bootstrap_max_bytes: int = Field(default=4096, ge=512, le=8192)
+    bootstrap_handoff: BootstrapHandoff | None = None
+    include_code: bool = False
+    prompt_recall: bool = True
     capture_prompts: bool = True
     flush_on_capture: bool = False
-    request_timeout_seconds: float = Field(default=1.0, gt=0)
-    http_budget_seconds: float = Field(default=4.0, gt=0)
+    request_timeout_seconds: float = Field(default=3.0, gt=0)
+    http_budget_seconds: float = Field(default=6.0, gt=0)
     flush_max_calls: int = Field(default=4, ge=1, le=16)
 
     @field_validator("allow_insecure_http", mode="before")
@@ -194,14 +220,51 @@ class CodexPluginSettings(BaseSettings):
             return None
         return value.strip() or None
 
+    def scope_binding_settings(self) -> ScopeBindingSettings:
+        """Return the values that the Scope client uses, with the authorization unwrapped."""
+
+        return ScopeBindingSettings(
+            server_url=self.server_url,
+            authorization=None if self.authorization is None else self.authorization.get_secret_value(),
+            scope_id=self.scope_id,
+            request_timeout_seconds=self.request_timeout_seconds,
+        )
+
+    def prompt_settings(self) -> PromptSettings:
+        """Return the values that the prompt flow uses."""
+
+        return PromptSettings(
+            scope_binding=self.scope_binding_settings(),
+            include_code=self.include_code,
+            context_assembly=self.context_assembly,
+            prompt_recall=self.prompt_recall,
+            capture_prompts=self.capture_prompts,
+            flush_on_capture=self.flush_on_capture,
+            flush_max_calls=self.flush_max_calls,
+        )
+
+
+# The PreToolUse and Stop hooks run under a 10-second host deadline (hooks.json). Keep their HTTP budget below it so
+# uv/Python start-up and the hook's output fit inside the limit; a hook killed at the deadline returns no decision.
+_HOOK_HOST_TIMEOUT_SECONDS = 10.0
+_HOOK_STARTUP_AND_OUTPUT_MARGIN_SECONDS = 2.0
+
+
+def host_bounded_http_budget(configured_seconds: float) -> float:
+    """Bound a deadline-gated hook's HTTP budget below the host process deadline."""
+
+    return min(configured_seconds, _HOOK_HOST_TIMEOUT_SECONDS - _HOOK_STARTUP_AND_OUTPUT_MARGIN_SECONDS)
+
 
 def _server_url_from_mcp_configuration() -> str:
     configuration = _McpConfiguration.model_validate_json(_MCP_CONFIGURATION_PATH.read_text())
     return _http_base_url(configuration.mcp_servers["powercontext"].url, allow_insecure_http=True)
 
 
-def _stored_authorization(server_url: str) -> str | None:
-    path = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser() / "powercontext" / "credentials.json"
+def _stored_authorization(server_url: str, *, credential_file: Path | None = None) -> str | None:
+    path = credential_file or (
+        Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser() / "powercontext" / "credentials.json"
+    )
     try:
         if path.is_symlink() or not path.is_file() or (os.name != "nt" and stat.S_IMODE(path.stat().st_mode) & 0o077):
             return None
@@ -223,6 +286,8 @@ def _stored_authorization(server_url: str) -> str | None:
             scheme.casefold() != "bearer"
             or not separator
             or not credential
+            or not credential.isascii()
+            or not credential.isprintable()
             or any(character.isspace() for character in credential)
         ):
             return None
@@ -250,4 +315,4 @@ def _http_base_url(mcp_url: str, *, allow_insecure_http: bool = False) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, base_path, "", "")).rstrip("/")
 
 
-__all__ = ["CodexPluginSettings"]
+__all__ = ["BootstrapHandoff", "CodexPluginSettings"]

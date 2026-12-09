@@ -33,9 +33,20 @@ A local checkout works as well:
 powercontext setup openclaw --source .
 ```
 
-`setup openclaw` builds the plugin with pnpm, installs it with `openclaw plugins install --link --force`, enables it as
-the `memory` plugin slot, adds the PowerContext tools to `tools.alsoAllow`, and restarts the OpenClaw gateway. It does
-not start the Server.
+`setup openclaw` builds the plugin with pnpm, packs it with `pnpm pack`, and installs the archive with
+`openclaw plugins install --force --no-enable <archive>`. It then adds only the activation settings that are absent:
+it enables the plugin, selects it for the `memory` plugin slot, turns on `autoRecall`, `autoCapture` and conversation
+access, adds the PowerContext tools to `tools.alsoAllow` on first activation, and restarts the OpenClaw gateway. If you
+have disabled or denied the plugin, left it out of a non-empty `plugins.allow`, or selected another memory plugin, setup
+leaves it inactive. It does not start the Server.
+
+Releases whose `plugins install` has no `--no-enable`, such as 2026.8.1, enable a plugin while installing it. On those
+releases setup runs `openclaw plugins install --force --accept-capabilities <archive>` (`--accept-capabilities` only
+when the release lists it) and first checks that installation would not override your choices. It stops without
+changing anything if `plugins.deny` lists the plugin, `plugins.allow` is non-empty and omits it, or
+`plugins.slots.memory` selects another plugin while neither this plugin nor all plugins are disabled. On those releases
+the plugin is active as soon as installation finishes, before setup writes its endpoint; if a later setup step fails,
+fix the cause and rerun setup.
 
 Start the Server, then start a new OpenClaw session:
 
@@ -59,13 +70,33 @@ Recalled content is labelled as untrusted historical evidence; current system in
 the user's request always take precedence.
 
 Explicit memory reads bypass preparation. Search calls `/v1/memory/search`, limits the query to 8192 characters, and
-clamps the requested result limit to 1–50 (default 10). Get calls `/v1/memory/entries/get` and returns at most 120
-lines and 12,000 characters per read.
+clamps the requested result limit to 1–50 (default 10). Results read `hits[].memory` with its real Atomic
+Artifact reference, content, state, and state version. The host's `score` and `minScore` use the RRF score divided by
+`matched-channel-count / 61`, clamped to 0–1; this is a relative rank measure, not confidence or semantic similarity.
+Response `matched_by` values are `text` and `vector`; the request still uses `fts` or `auto` mode.
+Get reads the exact generic Artifact revision and returns at most 120 lines and 12,000 characters per read.
+Paths encode Atomic references (`{family: "atomic-memory", artifact_id, revision}`, with `state_version` when known);
+any other path is rejected locally before a request is sent.
+
+Store returns real Atomic records and an encoded snapshot path. Revise requires the captured content revision,
+reads the current content ETag, and sends it in `If-Match`; a content conflict requires inspection before retrying.
+Manual content edits use content revision CAS and do not include lifecycle state CAS. The compatibility tool
+`powercontext_memory_retire` performs reversible forgetting with the captured Artifact reference and `state_version`.
 
 Eligible user prompts from direct/private sessions are captured separately as Content Sources with a deterministic
 source id, so repeated captures are idempotent. Group, channel, and incognito sessions are excluded. The plugin never
 synchronizes the complete OpenClaw transcript. Recall, capture, and boundary flushing fail open: an unavailable
 Server, timeout, redirect, or invalid response leaves the prompt unchanged and never blocks ordinary work.
+
+The public `before_compaction` hook provides best-effort checkpointing. Capture and flush use one resolved Scope,
+the deterministic Source ID uses the public `runId` for `agent_end` and a streaming canonical hash of the complete
+JSON-shaped payload for the less frequent `before_compaction` event, and acknowledgement requires a
+valid `current_cursor` at or beyond the captured Source position. Cursor lag and `remaining_work` are retried up to
+`flushMaxCalls` (default `4`, range `1`–`16`) within a one-second boundary budget that starts when the flush is queued, with `timeoutMs` retained as the
+per-request ceiling. Unacknowledged accepted positions remain pending for `session_end`, `gateway_stop`, or Server
+scheduling. Closing work skips ahead of queued pre-compaction work, while queue waiting counts against each event's
+boundary budget. A queued boundary that exhausts its budget emits a content-free `deadline_exceeded` diagnostic and
+retains pending positions. OpenClaw continues compaction after hook failures, so this is not a required checkpoint mode.
 
 The plugin exposes five tools: `powercontext_memory_search`, `powercontext_memory_get`,
 `powercontext_memory_store`, `powercontext_memory_revise`, and `powercontext_memory_retire`. Mutating tools

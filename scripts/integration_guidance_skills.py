@@ -14,12 +14,13 @@
 
 """Load packaged Skill resources and expose controlled, observable evaluation reads.
 
-This is evaluation infrastructure, not a distribution generator or native host
-Skill loader. Native discovery and installation are qualified separately.
+The copy CLI checks standard packaged resources without model calls. Native
+discovery and installation are qualified separately from resource consistency.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 from pathlib import Path
@@ -28,17 +29,33 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 
+from powercontext.cli.guidance import HOST_GUIDANCE, write_if_changed
+
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY_NAME = "powercontext-project-context"
-FILE_HOSTS = {
-    host: f"integrations/{host}/plugins/powercontext/skills/powercontext-project-context"
-    for host in ("codex", "claude-code", "workbuddy", "pi", "opencode")
-} | {
-    "agent-plugin": "integrations/agent-plugin/powercontext/skills/powercontext-project-context",
-    "hermes": "integrations/hermes/plugins/powercontext/skills/powercontext-project-context",
-    "minimax": "integrations/minimax/plugins/powercontext/skills/powercontext-project-context",
-    "openclaw": "integrations/openclaw/plugins/memory-powercontext/skills/powercontext-project-context",
-}
+FILE_HOSTS = {host: descriptor.skill.as_posix() for host, descriptor in HOST_GUIDANCE.items()}
+
+
+def shared_resources(root: Path = ROOT) -> dict[Path, bytes]:
+    """Copy shared resources while retaining each package's native binding description."""
+    source = root / HOST_GUIDANCE["agent-plugin"].skill
+    resources = {p.relative_to(source).as_posix(): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    output = {}
+    for descriptor in HOST_GUIDANCE.values():
+        for name, content in sorted(resources.items()):
+            if name == "references/host.md":
+                content = (root / descriptor.skill / name).read_bytes()
+            output[root / descriptor.skill / name] = content
+    return output
+
+
+def sync_resources(root: Path = ROOT, *, check: bool = False) -> tuple[Path, ...]:
+    expected = shared_resources(root)
+    changed = tuple(path for path, content in expected.items() if not path.is_file() or path.read_bytes() != content)
+    if not check:
+        for path in changed:
+            write_if_changed(path, expected[path])
+    return changed
 
 
 def file_skill(directory: Path) -> dict[str, Any]:
@@ -79,22 +96,12 @@ def file_skill(directory: Path) -> dict[str, Any]:
 
 
 def with_skill_resources(catalog: dict[str, Any]) -> dict[str, Any]:
-    if catalog["host"] == "dsh":
-        skills = catalog.get("skills")
-        if not skills:
-            message = "DSH catalog lacks runtime Skills; export it from the current SDK runtime test"
-            raise ValueError(message)
-        resources = {skill["name"]: skill["content"] for skill in skills}
-        entry = next((skill for skill in skills if skill["name"] == ENTRY_NAME), None)
-        if entry is None:
-            message = f"DSH catalog lacks router Skill {ENTRY_NAME}; export it from the current SDK runtime test"
-            raise ValueError(message)
-        return {**catalog, "skill_resources": resources, "skill": entry}
     skill = file_skill(ROOT / FILE_HOSTS[catalog["host"]])
-    if catalog["host"] == "hermes":
+    if catalog["host"] in {"dsh", "hermes"}:
         native = catalog.get("skill", {})
-        if native.get("name") != f"powercontext:{ENTRY_NAME}" or not isinstance(native.get("description"), str):
-            message = "Hermes catalog lacks native Skill metadata; export it with tests/e2e/test_hermes_skills.py"
+        if native.get("name") != ENTRY_NAME or not isinstance(native.get("description"), str):
+            host = "DSH" if catalog["host"] == "dsh" else "Hermes"
+            message = f"{host} catalog lacks native Skill metadata; export it from the current native host test"
             raise ValueError(message)
         # Discovery must use what the host exposes, even when it is empty or stale.
         skill.update(name=native["name"], description=native["description"])
@@ -123,8 +130,8 @@ class SkillReadingModel:
         workflow = {"skill_search": ("memory", "scope-memory.md"), "skill_handoff": ("handoff", "work-handoff.md")}
         if case in workflow and self.available:
             domain, filename = workflow[case]
-            entry = f"powercontext:{ENTRY_NAME}" if record["host"] == "hermes" else ENTRY_NAME
-            expected = f"powercontext-{domain}" if record["host"] == "dsh" else f"{entry}/references/{filename}"
+            entry = ENTRY_NAME
+            expected = f"{entry}/references/{filename}"
             read = self.reads_before_operation if self.reads_before_operation is not None else list(self.loaded)
             record["skill_workflow"] = {"expected": expected, "read_before_operation": read, "passed": expected in read}
             if expected not in read:
@@ -142,7 +149,7 @@ class SkillReadingModel:
         tool = {
             "name": "read_skill_resource",
             "description": "Evaluation-only Skill reader. Read a visible Skill by its exact name, or a reference as "
-            "<skill-name>/references/<file> after discovering its link. Runtime domain Skills use their own names. "
+            "<skill-name>/references/<file> after discovering its link. "
             "Read only relevant detail when needed; ordinary coding needs no Skill detour. "
             "Read requested guidance before calling a data operation; do not batch these together.",
             "parameters": {
@@ -194,3 +201,23 @@ class SkillReadingModel:
                 result = {"role": "tool", "tool_call_id": call["id"], "content": self.resources[resource]}
                 self.steps.append({"call": call, "result": result})
                 messages.append(result)
+
+
+def main() -> None:
+    """Copy or check shared resources locally, without running model evaluation."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--write", action="store_true", help="copy shared resources into native packages")
+    mode.add_argument("--check", action="store_true", help="reject drift without modifying files")
+    arguments = parser.parse_args()
+    changed = sync_resources(check=arguments.check)
+    if arguments.check and changed:
+        raise SystemExit(
+            "Shared integration resources are stale:\n" + "\n".join(str(path.relative_to(ROOT)) for path in changed)
+        )
+    for directory in FILE_HOSTS.values():
+        file_skill(ROOT / directory)
+
+
+if __name__ == "__main__":
+    main()

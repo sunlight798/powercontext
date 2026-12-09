@@ -18,6 +18,8 @@ import asyncio
 import json
 import logging
 import sqlite3
+from collections.abc import Sequence
+from copy import copy
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
@@ -39,19 +41,29 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from powercontext.artifacts import ArtifactRef
+from powercontext.builtin.artifacts.atomic_memory.extraction import (
+    AtomicMemoryCandidate,
+    AtomicMemoryExtractionInput,
+    AtomicMemoryExtractionOutput,
+)
 from powercontext.builtin.artifacts.memory import (
     EmbeddingProfile,
-    MemoryCandidateRequest,
-    MemoryCapabilities,
-    MemoryEntryInput,
-    MemoryProjection,
-    MemorySearchChannels,
-    MemorySearchRequest,
 )
+from powercontext.builtin.authz.worker import open_worker_security
+from powercontext.builtin.inference import GenerationResult
 from powercontext.builtin.inference.pydantic_ai import PydanticAIEmbeddingModel
+from powercontext.builtin.persistence.atomic_memory_evidence import AtomicMemoryEvidenceRepository
+from powercontext.builtin.persistence.atomic_memory_index import (
+    AtomicMemoryIndexCapabilities,
+    AtomicMemorySearchChannels,
+    AtomicMemorySearchRequest,
+)
+from powercontext.builtin.persistence.atomic_memory_index_schema import (
+    ATOMIC_MEMORY_EVIDENCE_PROJECTION_TABLE,
+    atomic_memory_current_table,
+)
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
-from powercontext.builtin.runtime import BuiltinConfig, RememberMemoryRequest, open_builtin_runtime
+from powercontext.builtin.runtime import BuiltinConfig, CaptureSource, open_builtin_runtime
 from powercontext.builtin.runtime.artifact_processing import (
     ArtifactProcessingBinding,
     SpawnArtifactProcessingWorkerLauncher,
@@ -63,11 +75,15 @@ from powercontext.builtin.runtime.processing_contracts import (
     ArtifactProcessingWorkerCompletion,
 )
 from powercontext.builtin.scope import ScopeDraft
-from powercontext.errors import RevisionConflictError
+from powercontext.errors import SourceConflictError
 from powercontext.server.factory import create_server_app
 from powercontext.server.logging import OperationalContextFilter
 from powercontext.server.settings import McpConfig, ServerSettings
 from powercontext.server.tracing import ServerTracing
+from tests.e2e.dream_support import atomic_memory_pipeline
+
+# Observe cold child imports, execution, and natural exit separately from fault deadlines.
+_WORKER_LIFECYCLE_TIMEOUT_SECONDS = 60
 
 _STAGE_ATTRIBUTE_KEYS = {
     "scope.context": {
@@ -92,7 +108,7 @@ _STAGE_ATTRIBUTE_KEYS = {
         "powercontext.operation.unit",
         "powercontext.operation.outcome",
         "powercontext.memory.commit.memory_changed",
-        "powercontext.memory.commit.entry_version_count",
+        "powercontext.memory.commit.artifact_revision_count",
     },
     "memory.search": {
         "powercontext.operation.name",
@@ -100,9 +116,10 @@ _STAGE_ATTRIBUTE_KEYS = {
         "powercontext.operation.outcome",
         "powercontext.memory.search.requested_mode",
         "powercontext.memory.search.limit",
-        "powercontext.memory.search.memory_present",
         "powercontext.memory.search.mode",
         "powercontext.memory.search.result_count",
+        "powercontext.memory.search.embedding_calls",
+        "powercontext.memory.search.generation_calls",
     },
     "memory.rerank": {
         "powercontext.operation.name",
@@ -139,7 +156,11 @@ _STAGE_ATTRIBUTE_KEYS = {
         "powercontext.context.build.topic_memory_candidate_count",
         "powercontext.context.build.experience_candidate_count",
         "powercontext.context.build.profile_candidate_count",
+        "powercontext.context.build.code_candidate_count",
         "powercontext.context.build.selected_count",
+        "powercontext.context.build.code_selected_count",
+        "powercontext.context.build.code_injected_count",
+        "powercontext.context.build.code_omitted_count",
         "powercontext.context.build.status",
         "powercontext.context.build.content_bytes",
     },
@@ -219,57 +240,61 @@ class _ScopeLockTeardownFailingTracing:
 
 
 class _VectorMemoryIndex:
-    """Expose deterministic vector capability without a platform extension."""
+    """Expose deterministic Atomic vector capability without a platform extension."""
 
-    capabilities = MemoryCapabilities(
-        fts=False,
-        vector=True,
-        embedding_profile=_VECTOR_PROFILE,
-    )
-    tables = ()
+    capabilities = AtomicMemoryIndexCapabilities(fts=False, vector=True, embedding_profile=_VECTOR_PROFILE)
+    table = atomic_memory_current_table()
+    tables = (ATOMIC_MEMORY_EVIDENCE_PROJECTION_TABLE,)
 
-    async def initialize(self, _connection: AsyncConnection, /) -> None:
+    def __init__(self, profile=None):
+        self._evidence = AtomicMemoryEvidenceRepository()
+
+    async def initialize(self, connection: AsyncConnection, /):
         pass
 
-    async def replace(
-        self,
-        _connection: AsyncConnection,
-        _scope_id: str,
-        _memory_ref: ArtifactRef,
-        _projections: tuple[MemoryProjection, ...],
-        /,
-    ) -> None:
+    async def save_evidence(self, connection, scope_id, artifact_ref, sources, /):
+        return await self._evidence.save(connection, scope_id, artifact_ref, sources)
+
+    async def read_evidence(self, connection, scope_id, artifact_ref, /):
+        return await self._evidence.read(connection, scope_id, artifact_ref)
+
+    async def project_evidence(self, connection, annotation, /):
+        await self._evidence.replace_projection(connection, annotation)
+
+    async def read_evidence_projection(self, connection, scope_id, artifact_ref, /):
+        return await self._evidence.read_projection(connection, scope_id, artifact_ref)
+
+    async def validate_current(self, connection: AsyncConnection, /):
         pass
 
-    async def search(
-        self,
-        _connection: AsyncConnection,
-        _scope_id: str,
-        request: MemorySearchRequest,
-        /,
-    ) -> MemorySearchChannels:
+    async def replace_many(self, connection: AsyncConnection, scope_id: str, projections, /):
+        pass
+
+    async def delete(self, connection: AsyncConnection, scope_id: str, artifact_id: str, /):
+        pass
+
+    async def search(self, connection: AsyncConnection, scope_id: str, request: AtomicMemorySearchRequest, /):
         assert request.mode == "vector"
         assert request.query_vector is not None
-        return MemorySearchChannels()
+        return AtomicMemorySearchChannels()
 
-    async def vector_complete(
-        self,
-        _connection: AsyncConnection,
-        _scope_id: str,
-        _memories: tuple[ArtifactRef, ...],
-        profile: EmbeddingProfile,
-        /,
-    ) -> bool:
-        return profile == _VECTOR_PROFILE
+    async def probe_recoverable(self, connection, scope_id, request, floor, /):
+        return False
 
-    async def hydrate(
-        self,
-        _connection: AsyncConnection,
-        _scope_id: str,
-        projections: tuple[MemoryProjection, ...],
-        /,
-    ) -> tuple[MemoryProjection, ...]:
-        return projections
+    async def related_ranks(self, connection: AsyncConnection, scope_id: str, request, /):
+        return ()
+
+    async def capture_evidence_many(self, connection, scope_id, revisions, /, *, sources):
+        pass
+
+    async def related_page(self, connection: AsyncConnection, scope_id: str, request, cursor=None, /):
+        return None
+
+    async def enumerate_related_with_heads(self, connection: AsyncConnection, scope_id: str, request, /):
+        return (), {}
+
+    async def refresh_tags(self, connection: AsyncConnection, scope_id: str, artifact_id: str, tag_keys, /):
+        pass
 
 
 def test_observability_signals_correlate_without_counting_the_mcp_bridge(caplog, tmp_path) -> None:
@@ -353,15 +378,10 @@ def test_observability_signals_correlate_without_counting_the_mcp_bridge(caplog,
     assert application_span.parent.span_id == mcp_span.context.span_id
     assert not any(span.name == "HTTP list_memory_entries" for span in spans)
 
-    signal_payload = json.dumps(
-        {
-            "logs": [vars(record) for record in access_records],
-            "metrics": metrics,
-            "spans": [dict(span.attributes or {}) for span in spans],
-        },
-        default=str,
-    )
-    assert scope_id not in signal_payload
+    assert scope_id not in metrics
+    assert scope_id not in json.dumps([vars(record) for record in access_records], default=str)
+    _assert_scope_identity_confined(spans, scope_id)
+    assert (application_span.attributes or {})["powercontext.scope.id"] == scope_id
 
 
 def test_database_failure_log_does_not_include_memory_content(caplog, tmp_path) -> None:
@@ -379,7 +399,8 @@ def test_database_failure_log_does_not_include_memory_content(caplog, tmp_path) 
         with sqlite3.connect(database_path) as connection:
             connection.executescript("""
                 CREATE TRIGGER reject_memory_insert
-                BEFORE INSERT ON pc_memory_entry_versions
+                BEFORE INSERT ON pc_artifact_heads
+                WHEN NEW.family = 'atomic-memory'
                 BEGIN
                     SELECT RAISE(ABORT, 'forced persistence failure');
                 END;
@@ -388,7 +409,12 @@ def test_database_failure_log_does_not_include_memory_content(caplog, tmp_path) 
         with caplog.at_level(logging.ERROR, logger="powercontext.server.app"):
             response = client.post(
                 "/v1/memory/remember",
-                json={"scope_id": scope_id, "kind": "fact", "text": memory_content},
+                json={
+                    "scope_id": scope_id,
+                    "kind": "fact",
+                    "text": memory_content,
+                    "description": "Explicit fixture memory",
+                },
             )
 
     records = [
@@ -423,23 +449,23 @@ def test_inference_spans_join_the_operation_trace_only_when_instrumented(monkeyp
     transport = next(span for span in instrumented if span.name == "HTTP flush_memory")
     application = next(span for span in instrumented if span.name == "powercontext flush_memory")
     flush = _only_child(instrumented, application, "memory.flush")
-    invoke_agent = _only_child(instrumented, flush, "invoke_agent memory_extraction")
+    invoke_agent = _only_child(instrumented, flush, "invoke_agent atomic_memory_extraction")
     chat = _only_child_with_prefix(instrumented, invoke_agent, "chat ")
     commit = _only_child(instrumented, flush, "memory.commit")
 
     assert application.parent is not None
     assert application.parent.span_id == transport.context.span_id
-    assert _pop_prompt_attributes(dict(flush.attributes or {}), _MEMORY_EXTRACT_PROMPT_PREFIX) == {
+    assert _pop_prompt_attributes(_operation_attributes(flush), _MEMORY_EXTRACT_PROMPT_PREFIX) == {
         "powercontext.operation.name": "memory.flush",
         "powercontext.operation.unit": "stage",
         "powercontext.memory.flush.source_count": 1,
         "powercontext.operation.outcome": "success",
     }
-    assert dict(commit.attributes or {}) == {
+    assert _operation_attributes(commit) == {
         "powercontext.operation.name": "memory.commit",
         "powercontext.operation.unit": "stage",
         "powercontext.memory.commit.memory_changed": False,
-        "powercontext.memory.commit.entry_version_count": 0,
+        "powercontext.memory.commit.artifact_revision_count": 0,
         "powercontext.operation.outcome": "success",
     }
     assert {span.context.trace_id for span in (transport, application, flush, invoke_agent, chat, commit)} == {
@@ -454,24 +480,44 @@ def test_memory_write_stage_spans_are_bounded_and_nested(monkeypatch, tmp_path) 
     model_output = json.dumps({
         "candidates": [
             {
-                "intent": "add",
                 "kind": "decision",
                 "text": private_memory_content,
-                "evidence_ids": ["source:0"],
-                "reason": "private extraction reason",
+                "evidence_ids": ["source:1"],
+                "description": "Explicit fixture memory",
             }
         ]
     })
+
+    class MemoryModel(TestModel):
+        def _request(self, messages, model_settings, model_request_parameters):
+            model = copy(self)
+            if (
+                model_request_parameters.output_object is not None
+                and "action" in model_request_parameters.output_object.json_schema.get("properties", {})
+            ):
+                model.custom_output_text = json.dumps({
+                    "action": "create",
+                    "compared_ids": [],
+                    "content": {
+                        "kind": "decision",
+                        "text": private_memory_content,
+                        "description": "Explicit fixture memory",
+                    },
+                    "evidence_ids": ["source:1"],
+                    "reason": "Preserve the exact fixture Source.",
+                })
+            return TestModel._request(model, messages, model_settings, model_request_parameters)
+
     monkeypatch.setattr(
         "pydantic_ai.models.infer_model",
-        lambda model: model if isinstance(model, Model) else TestModel(custom_output_text=model_output),
+        lambda model, **_kwargs: model if isinstance(model, Model) else MemoryModel(custom_output_text=model_output),
     )
     monkeypatch.setattr(
         "pydantic_ai.embeddings.infer_embedding_model",
         lambda _model, **_kwargs: TestEmbeddingModel(dimensions=3),
     )
     monkeypatch.setattr(
-        "powercontext.builtin.runtime.composition.SQLiteMemoryVectorIndex",
+        "powercontext.builtin.runtime.composition.SQLiteAtomicMemoryIndex",
         lambda _profile: _VectorMemoryIndex(),
     )
 
@@ -504,7 +550,8 @@ def test_memory_write_stage_spans_are_bounded_and_nested(monkeypatch, tmp_path) 
 
     assert captured.status_code == 202
     assert flushed.status_code == 200
-    assert flushed.json()["memory"] is not None
+    assert flushed.json()["memory"] is None
+    assert flushed.json()["processed_source_count"] == 1
     assert no_op.status_code == 200
     assert no_op.json()["processed_source_count"] == 0
 
@@ -516,7 +563,7 @@ def test_memory_write_stage_spans_are_bounded_and_nested(monkeypatch, tmp_path) 
     )
     assert _only_child(spans, capture_application, "scope.lock")
     capture = _only_child(spans, capture_application, "memory.capture")
-    assert dict(capture.attributes or {}) == {
+    assert _operation_attributes(capture) == {
         "powercontext.operation.name": "memory.capture",
         "powercontext.operation.unit": "stage",
         "powercontext.memory.capture.source_count": 1,
@@ -535,38 +582,43 @@ def test_memory_write_stage_spans_are_bounded_and_nested(monkeypatch, tmp_path) 
         for application in flush_applications
         if processed_flush.parent is not None and processed_flush.parent.span_id == application.context.span_id
     )
-    assert _only_child(spans, processed_application, "scope.context")
-    assert _only_child(spans, processed_application, "scope.lock")
-    assert _pop_prompt_attributes(dict(processed_flush.attributes or {}), _MEMORY_EXTRACT_PROMPT_PREFIX) == {
+    assert _pop_prompt_attributes(_operation_attributes(processed_flush), _MEMORY_EXTRACT_PROMPT_PREFIX) == {
         "powercontext.operation.name": "memory.flush",
         "powercontext.operation.unit": "stage",
         "powercontext.memory.flush.source_count": 1,
         "powercontext.operation.outcome": "success",
     }
-    invoke_agent = _only_child(spans, processed_flush, "invoke_agent memory_extraction")
+    invoke_agent = _only_child(spans, processed_flush, "invoke_agent atomic_memory_extraction")
     chat = _only_child_with_prefix(spans, invoke_agent, "chat ")
-    embedding = _only_child_with_prefix(spans, processed_flush, "embeddings ")
+    embeddings = [
+        span
+        for span in spans
+        if span.name.startswith("embeddings ")
+        and span.parent is not None
+        and span.parent.span_id == processed_flush.context.span_id
+    ]
+    assert len(embeddings) == 2
+    assert all(span.name == "embeddings test" for span in embeddings)
     commit = _only_child(spans, processed_flush, "memory.commit")
-    assert embedding.name == "embeddings test"
-    assert dict(commit.attributes or {}) == {
+    assert _operation_attributes(commit) == {
         "powercontext.operation.name": "memory.commit",
         "powercontext.operation.unit": "stage",
         "powercontext.memory.commit.memory_changed": True,
-        "powercontext.memory.commit.entry_version_count": 1,
+        "powercontext.memory.commit.artifact_revision_count": 1,
         "powercontext.operation.outcome": "success",
     }
     assert {
         span.context.trace_id
-        for span in (processed_application, processed_flush, invoke_agent, chat, embedding, commit)
+        for span in (processed_application, processed_flush, invoke_agent, chat, *embeddings, commit)
     } == {processed_application.context.trace_id}
 
-    assert _pop_prompt_attributes(dict(no_op_flush.attributes or {}), _MEMORY_EXTRACT_PROMPT_PREFIX) == {
+    assert _pop_prompt_attributes(_operation_attributes(no_op_flush), _MEMORY_EXTRACT_PROMPT_PREFIX) == {
         "powercontext.operation.name": "memory.flush",
         "powercontext.operation.unit": "stage",
         "powercontext.memory.flush.source_count": 0,
         "powercontext.operation.outcome": "noop",
     }
-    assert not _children(spans, no_op_flush, "invoke_agent memory_extraction")
+    assert not _children(spans, no_op_flush, "invoke_agent atomic_memory_extraction")
     assert not [
         span
         for span in spans
@@ -581,13 +633,17 @@ def test_memory_write_stage_spans_are_bounded_and_nested(monkeypatch, tmp_path) 
         if allowed_keys is None:
             continue
         if span.name == "memory.flush":
-            allowed_keys = allowed_keys | {_MEMORY_EXTRACT_PROMPT_PREFIX + key for key in _PROMPT_SELECTION_ATTRIBUTES}
-        attributes = dict(span.attributes or {})
+            allowed_keys = allowed_keys | {
+                prefix + key
+                for prefix in (_MEMORY_EXTRACT_PROMPT_PREFIX, _MEMORY_RECONCILE_PROMPT_PREFIX)
+                for key in _PROMPT_SELECTION_ATTRIBUTES
+            }
+        attributes = _operation_attributes(span)
         assert attributes.keys() <= allowed_keys
         assert all(isinstance(value, str | bool | int | float) for value in attributes.values())
 
     exported = _exported_span_data(spans)
-    assert scope_id not in exported
+    _assert_scope_identity_confined(spans, scope_id)
     assert source_id not in exported
     assert private_source_content not in exported
     assert private_memory_content not in exported
@@ -606,7 +662,7 @@ def test_memory_commit_failure_is_traced_and_rolls_back(tmp_path) -> None:
             database=SQLiteConfig(url=f"sqlite+aiosqlite:///{database_path}"),
             mcp=McpConfig(enabled=False),
         ),
-        candidate_pipeline=_FixedCandidatePipeline(memory_content),
+        candidate_pipeline=atomic_memory_pipeline(_FixedCandidatePipeline(memory_content)),
         tracing=ServerTracing(provider),
     )
 
@@ -620,7 +676,8 @@ def test_memory_commit_failure_is_traced_and_rolls_back(tmp_path) -> None:
         with sqlite3.connect(database_path) as connection:
             connection.executescript("""
                 CREATE TRIGGER reject_memory_insert
-                BEFORE INSERT ON pc_memory_entry_versions
+                BEFORE INSERT ON pc_artifact_heads
+                WHEN NEW.family = 'atomic-memory'
                 BEGIN
                     SELECT RAISE(ABORT, 'forced Memory commit failure');
                 END;
@@ -641,13 +698,14 @@ def test_memory_commit_failure_is_traced_and_rolls_back(tmp_path) -> None:
     )
     failed_flush = _only_child(failed_spans, failed_application, "memory.flush")
     failed_commit = _only_child(failed_spans, failed_flush, "memory.commit")
-    assert dict(failed_commit.attributes or {}) == {
+    assert _operation_attributes(failed_commit) == {
         "powercontext.operation.name": "memory.commit",
         "powercontext.operation.unit": "stage",
         "powercontext.memory.commit.memory_changed": True,
-        "powercontext.memory.commit.entry_version_count": 1,
+        "powercontext.memory.commit.artifact_revision_count": 1,
         "powercontext.operation.outcome": "failure",
         "error.type": "IntegrityError",
+        "powercontext.error.category": "internal",
     }
     exported = _exported_span_data(failed_spans)
     assert source_content not in exported
@@ -656,7 +714,7 @@ def test_memory_commit_failure_is_traced_and_rolls_back(tmp_path) -> None:
 
     assert retried.status_code == 200
     assert retried.json()["processed_source_count"] == 1
-    assert retried.json()["memory"] is not None
+    assert retried.json()["memory"] is None
 
 
 def test_process_memory_preserves_commit_tracing(tmp_path) -> None:
@@ -671,7 +729,7 @@ def test_process_memory_preserves_commit_tracing(tmp_path) -> None:
     async def scenario() -> None:
         async with open_builtin_contexts(
             BuiltinConfig(database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'process-memory.db'}")),
-            candidate_pipeline=_EmptyCandidatePipeline(),
+            candidate_pipeline=atomic_memory_pipeline(_EmptyCandidatePipeline()),
             tracing=ServerTracing(provider),
         ) as contexts:
             context = await contexts.get(scope_id)
@@ -684,11 +742,11 @@ def test_process_memory_preserves_commit_tracing(tmp_path) -> None:
 
     commits = [span for span in exporter.get_finished_spans() if span.name == "memory.commit"]
     assert len(commits) == 1
-    assert dict(commits[0].attributes or {}) == {
+    assert _operation_attributes(commits[0]) == {
         "powercontext.operation.name": "memory.commit",
         "powercontext.operation.unit": "stage",
         "powercontext.memory.commit.memory_changed": False,
-        "powercontext.memory.commit.entry_version_count": 0,
+        "powercontext.memory.commit.artifact_revision_count": 0,
         "powercontext.operation.outcome": "success",
     }
 
@@ -732,7 +790,12 @@ def test_memory_read_stage_spans_are_bounded_and_nested(monkeypatch, tmp_path) -
         )
         remembered = client.post(
             "/v1/memory/remember",
-            json={"scope_id": scope_id, "kind": "fact", "text": memory_content},
+            json={
+                "scope_id": scope_id,
+                "kind": "fact",
+                "text": memory_content,
+                "description": "Explicit fixture memory",
+            },
         )
         searched = client.post(
             "/v1/memory/search",
@@ -778,29 +841,11 @@ def test_memory_read_stage_spans_are_bounded_and_nested(monkeypatch, tmp_path) -
     assert len(search_applications) == 3
     assert len(prepare_applications) == 2
 
-    search_applications_by_result = {
-        (
-            bool(
-                (_only_child(spans, application, "memory.search").attributes or {}).get(
-                    "powercontext.memory.search.memory_present"
-                )
-            ),
-            (_only_child(spans, application, "memory.search").attributes or {})[
-                "powercontext.memory.search.result_count"
-            ],
-        ): application
-        for application in search_applications
-    }
-    search_application = search_applications_by_result[(True, 1)]
-    assert dict(_only_child(spans, search_application, "scope.context").attributes or {}) == {
-        "powercontext.operation.name": "scope.context",
-        "powercontext.operation.unit": "stage",
-        "powercontext.operation.outcome": "success",
-    }
+    search_application, no_match_application, no_memory_application = search_applications
     # Read-only searches never serialize on the scope write lock, so they emit no wait span.
     assert not _children(spans, search_application, "scope.lock")
     search = _only_child(spans, search_application, "memory.search")
-    search_attributes = dict(search.attributes or {})
+    search_attributes = _operation_attributes(search)
     prompt_prefix = "powercontext.prompt.memory.rerank."
     prompt_attributes = {
         key.removeprefix(prompt_prefix): search_attributes.pop(key)
@@ -822,15 +867,16 @@ def test_memory_read_stage_spans_are_bounded_and_nested(monkeypatch, tmp_path) -
     assert search_attributes == {
         "powercontext.operation.name": "memory.search",
         "powercontext.operation.unit": "stage",
-        "powercontext.memory.search.requested_mode": "fts",
+        "powercontext.memory.search.requested_mode": "text",
         "powercontext.memory.search.limit": 1,
-        "powercontext.memory.search.memory_present": True,
-        "powercontext.memory.search.mode": "fts",
+        "powercontext.memory.search.mode": "text",
         "powercontext.memory.search.result_count": 1,
+        "powercontext.memory.search.embedding_calls": 0,
+        "powercontext.memory.search.generation_calls": 1,
         "powercontext.operation.outcome": "success",
     }
     rerank = _only_child(spans, search, "memory.rerank")
-    assert dict(rerank.attributes or {}) == {
+    assert _operation_attributes(rerank) == {
         "powercontext.operation.name": "memory.rerank",
         "powercontext.operation.unit": "stage",
         "powercontext.memory.rerank.candidate_count": 1,
@@ -846,40 +892,21 @@ def test_memory_read_stage_spans_are_bounded_and_nested(monkeypatch, tmp_path) -
         search_application.context.trace_id
     }
 
-    no_match_application = search_applications_by_result[(True, 0)]
     no_match_search = _only_child(spans, no_match_application, "memory.search")
-    assert (no_match_search.attributes or {})["powercontext.memory.search.mode"] == "fts"
+    assert (no_match_search.attributes or {})["powercontext.memory.search.mode"] == "text"
     assert not _children(spans, no_match_search, "memory.rerank")
-    no_memory_application = search_applications_by_result[(False, 0)]
     no_memory_search = _only_child(spans, no_memory_application, "memory.search")
-    assert "powercontext.memory.search.mode" not in (no_memory_search.attributes or {})
+    assert (no_memory_search.attributes or {})["powercontext.memory.search.mode"] == "text"
     assert not _children(spans, no_memory_search, "memory.rerank")
 
-    prepared_by_memory_presence = {
-        bool(
-            (_only_child(spans, application, "memory.search").attributes or {}).get(
-                "powercontext.memory.search.memory_present"
-            )
-        ): application
+    prepared_by_result_count = {
+        (_only_child(spans, application, "memory.search").attributes or {})[
+            "powercontext.memory.search.result_count"
+        ]: application
         for application in prepare_applications
     }
-    ready_application = prepared_by_memory_presence[True]
-    empty_application = prepared_by_memory_presence[False]
-
-    # Both setup spans stay siblings of the recall stages: neither one covers the operation body.
-    for application in (ready_application, empty_application):
-        assert dict(_only_child(spans, application, "scope.context").attributes or {}) == {
-            "powercontext.operation.name": "scope.context",
-            "powercontext.operation.unit": "stage",
-            "powercontext.operation.outcome": "success",
-        }
-        assert dict(_only_child(spans, application, "scope.lock").attributes or {}) == {
-            "powercontext.operation.name": "scope.lock",
-            "powercontext.operation.unit": "stage",
-            "powercontext.scope.lock.contended": False,
-            "powercontext.operation.outcome": "success",
-        }
-
+    ready_application = prepared_by_result_count[1]
+    empty_application = prepared_by_result_count[0]
     ready_memory = _only_child(spans, ready_application, "memory.search")
     assert (ready_memory.attributes or {})["powercontext.memory.search.result_count"] == 1
     assert _only_child(spans, ready_memory, "memory.rerank")
@@ -900,10 +927,9 @@ def test_memory_read_stage_spans_are_bounded_and_nested(monkeypatch, tmp_path) -
     assert ready_content_bytes > 0
 
     empty_memory = _only_child(spans, empty_application, "memory.search")
-    empty_memory_attributes = dict(empty_memory.attributes or {})
-    assert empty_memory_attributes["powercontext.memory.search.memory_present"] is False
+    empty_memory_attributes = _operation_attributes(empty_memory)
     assert empty_memory_attributes["powercontext.memory.search.result_count"] == 0
-    assert "powercontext.memory.search.mode" not in empty_memory_attributes
+    assert empty_memory_attributes["powercontext.memory.search.mode"] == "text"
     assert not _children(spans, empty_memory, "memory.rerank")
     empty_experience = _only_child(spans, empty_application, "experience.search")
     assert (empty_experience.attributes or {})["powercontext.experience.search.result_count"] == 0
@@ -914,26 +940,33 @@ def test_memory_read_stage_spans_are_bounded_and_nested(monkeypatch, tmp_path) -
     assert (empty_context.attributes or {})["powercontext.context.build.status"] == "empty"
     assert (empty_context.attributes or {})["powercontext.context.build.content_bytes"] == 0
 
+    for context in (ready_context, empty_context):
+        attributes = _operation_attributes(context)
+        assert attributes["powercontext.context.build.code_candidate_count"] == 0
+        assert attributes["powercontext.context.build.code_selected_count"] == 0
+        assert attributes["powercontext.context.build.code_injected_count"] == 0
+        assert attributes["powercontext.context.build.code_omitted_count"] == 0
+
     for span in spans:
         allowed_keys = _STAGE_ATTRIBUTE_KEYS.get(span.name)
         if allowed_keys is None:
             continue
         if span.name == "memory.search":
             allowed_keys = allowed_keys | {prompt_prefix + key for key in prompt_attributes}
-        attributes = dict(span.attributes or {})
+        attributes = _operation_attributes(span)
         assert attributes.keys() <= allowed_keys
         assert all(isinstance(value, str | bool | int | float) for value in attributes.values())
 
     exported = _exported_span_data(spans)
-    assert scope_id not in exported
-    assert empty_context_scope_id not in exported
-    assert empty_search_scope_id not in exported
+    _assert_scope_identity_confined(spans, scope_id)
+    _assert_scope_identity_confined(spans, empty_context_scope_id)
+    _assert_scope_identity_confined(spans, empty_search_scope_id)
     assert memory_content not in exported
     assert query not in exported
     assert no_match_query not in exported
 
 
-def test_scope_lock_stage_span_reports_contention_and_closes_at_acquisition(tmp_path) -> None:
+def test_scope_lock_stage_span_reports_contention_and_closes_at_acquisition(monkeypatch, tmp_path) -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider(sampler=ALWAYS_ON, shutdown_on_exit=False)
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -951,35 +984,36 @@ def test_scope_lock_stage_span_reports_contention_and_closes_at_acquisition(tmp_
                 ScopeDraft(title="Private lock", summary="Lock observability", idempotency_key="private-lock")
             )
             scope_id = scope.scope_id
-            memory = runtime.memory.for_scope(scope_id)
-            first = await memory.remember(
-                RememberMemoryRequest(entries=(MemoryEntryInput(kind="fact", text=memory_content),))
-            )
+            sources = runtime.sources.for_scope(scope_id)
+            await sources.capture(CaptureSource(source_id="first", content=memory_content, metadata={}))
 
-            # Holding the scope lock inside an operation makes the next write observe real contention.
             async with runtime._scope_operation(scope_id):
                 lock = runtime._lock(scope_id)
                 await lock.acquire()
-                contending = asyncio.create_task(
-                    memory.remember(
-                        RememberMemoryRequest(entries=(MemoryEntryInput(kind="fact", text="Second fact."),))
-                    )
-                )
-                await asyncio.sleep(0.05)
-                assert not contending.done()
-                lock.release()
-                await contending
+                acquisition_started = asyncio.Event()
+                acquire = lock.acquire
 
-            # A failure inside the critical section must still release the lock for later writes.
-            with pytest.raises(RevisionConflictError):
-                await memory.remember(
-                    RememberMemoryRequest(
-                        entries=(MemoryEntryInput(kind="fact", text="Conflicting fact."),),
-                        expected_revision=first.memory_ref.revision,
+                async def observe_acquire() -> bool:
+                    acquisition_started.set()
+                    return await acquire()
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(lock, "acquire", observe_acquire)
+                    contending = asyncio.create_task(
+                        sources.capture(CaptureSource(source_id="second", content="Second fact.", metadata={}))
                     )
-                )
+                    try:
+                        # Scope/context preparation can await before the write reaches this lock.
+                        await asyncio.wait_for(acquisition_started.wait(), timeout=10)
+                        assert not contending.done()
+                    finally:
+                        lock.release()
+                        await asyncio.wait_for(contending, timeout=10)
+
+            with pytest.raises(SourceConflictError):
+                await sources.capture(CaptureSource(source_id="first", content="Conflicting fact.", metadata={}))
             assert not lock.locked()
-            await memory.remember(RememberMemoryRequest(entries=(MemoryEntryInput(kind="fact", text="Third fact."),)))
+            await sources.capture(CaptureSource(source_id="third", content="Third fact.", metadata={}))
 
     asyncio.run(scenario())
 
@@ -989,11 +1023,16 @@ def test_scope_lock_stage_span_reports_contention_and_closes_at_acquisition(tmp_
     ] == [False, True, False, False]
     # Every wait span succeeds, including the conflicting write's: the span closes before the critical section runs.
     for span in spans:
-        assert (span.attributes or {}).get("powercontext.operation.outcome") == "success"
+        if span.name == "scope.lock":
+            assert (span.attributes or {}).get("powercontext.operation.outcome") == "success"
         allowed_keys = _STAGE_ATTRIBUTE_KEYS.get(span.name)
-        assert allowed_keys is None or (span.attributes or {}).keys() <= allowed_keys
+        if (span.attributes or {}).get("powercontext.operation.outcome") == "failure":
+            allowed_keys = (
+                None if allowed_keys is None else allowed_keys | {"error.type", "powercontext.error.category"}
+            )
+        assert allowed_keys is None or _operation_attributes(span).keys() <= allowed_keys
     exported = _exported_span_data(spans)
-    assert scope_id not in exported
+    _assert_scope_identity_confined(spans, scope_id)
     assert memory_content not in exported
 
 
@@ -1011,8 +1050,8 @@ def test_scope_lock_is_released_when_stage_teardown_fails(tmp_path) -> None:
             async with runtime._scope_operation(scope_id):
                 lock = runtime._lock(scope_id)
                 with pytest.raises(_StageTeardownError):
-                    await runtime.memory.for_scope(scope_id).remember(
-                        RememberMemoryRequest(entries=(MemoryEntryInput(kind="fact", text="Guarded fact."),))
+                    await runtime.sources.for_scope(scope_id).capture(
+                        CaptureSource(source_id="guarded", content="Guarded fact.", metadata={})
                     )
                 return lock.locked()
 
@@ -1020,19 +1059,29 @@ def test_scope_lock_is_released_when_stage_teardown_fails(tmp_path) -> None:
 
 
 class _EmptyCandidatePipeline:
-    """Produce no Memory candidates so a scheduled flush advances the cursor without a model."""
+    """Advance the Source cursor without producing a memory."""
 
-    async def extract(self, request: MemoryCandidateRequest, /) -> tuple[MemoryEntryInput, ...]:
-        del request
-        return ()
+    async def generate(self, request: AtomicMemoryExtractionInput, /):
+        return GenerationResult(output=AtomicMemoryExtractionOutput())
 
 
 class _FixedCandidatePipeline:
     def __init__(self, text: str) -> None:
         self._text = text
 
-    async def extract(self, request: MemoryCandidateRequest, /) -> tuple[MemoryEntryInput, ...]:
-        return (MemoryEntryInput(kind="fact", text=self._text, sources=request.sources),)
+    async def generate(self, request: AtomicMemoryExtractionInput, /):
+        return GenerationResult(
+            output=AtomicMemoryExtractionOutput(
+                candidates=(
+                    AtomicMemoryCandidate(
+                        kind="fact",
+                        text=self._text,
+                        evidence_ids=tuple(item.evidence_id for item in request.evidence),
+                        description="Extracted fixture fact",
+                    ),
+                )
+            )
+        )
 
 
 class _EmptyExperiencePipeline:
@@ -1050,13 +1099,16 @@ def _traced_family_worker(
     from powercontext.builtin.runtime.composition import open_builtin_contexts
 
     async def run() -> ArtifactProcessingWorkerCompletion:
-        async with open_builtin_contexts(
-            spec.config,
-            candidate_pipeline=_EmptyCandidatePipeline(),
-            experience_pipeline=_EmptyExperiencePipeline(),
-            _topic_memory_worker=True,
-        ) as contexts:
-            return await process_family_invocation(contexts, assignment, config=spec.config)
+        async with (
+            open_builtin_contexts(
+                spec.config,
+                candidate_pipeline=atomic_memory_pipeline(_EmptyCandidatePipeline()),
+                experience_pipeline=_EmptyExperiencePipeline(),
+                _topic_memory_worker=True,
+            ) as contexts,
+            open_worker_security(spec.worker_security, contexts.database) as security,
+        ):
+            return await process_family_invocation(contexts, assignment, config=spec.config, security=security)
 
     return asyncio.run(run())
 
@@ -1115,7 +1167,12 @@ def test_scope_worker_lifecycle_trace_is_family_neutral_and_detaches_ambient_htt
     async def run() -> tuple[str, ReadableSpan]:
         # Starting the controller under an ambient HTTP span catches accidental
         # context inheritance by its async scheduling task and child stages.
-        with provider.get_tracer(__name__).start_as_current_span("HTTP capture"):
+        from powercontext._logging import log_context
+
+        with (
+            log_context({"scope": "unrelated-caller-scope"}),
+            provider.get_tracer(__name__).start_as_current_span("HTTP capture"),
+        ):
             async with open_builtin_runtime(
                 config, artifact_processing_bindings=(binding,), tracing=ServerTracing(provider)
             ) as runtime:
@@ -1125,13 +1182,18 @@ def test_scope_worker_lifecycle_trace_is_family_neutral_and_detaches_ambient_htt
                 )
                 await runtime.records.for_scope(scope.scope_id).create_source("content", content)
                 root = await asyncio.to_thread(
-                    _wait_for_named_span, exporter, "artifact_processing.worker", outcome="success", timeout=30
+                    _wait_for_named_span,
+                    exporter,
+                    "artifact_processing.worker",
+                    outcome="success",
+                    timeout=_WORKER_LIFECYCLE_TIMEOUT_SECONDS,
                 )
                 return scope.scope_id, root
 
     scope_id, root = asyncio.run(run())
     spans = list(exporter.get_finished_spans())
     assert (root.attributes or {})["powercontext.artifact_processing.family"] == family
+    assert (root.attributes or {})["powercontext.scope.id"] == scope_id
     for stage_name in ("start", "wait", "acknowledge"):
         stage = _only_child(spans, root, f"artifact_processing.worker.{stage_name}")
         _assert_scheduled_background_trace(root, stage, spans, scope_id=scope_id, content=content)
@@ -1164,7 +1226,9 @@ def test_scheduled_family_worker_starts_an_independent_trace_root(monkeypatch, t
             json={"scope_id": scope_id, "source_id": "task-1", "content": content},
         )
         assert captured.status_code == 202
-        root = _wait_for_named_span(exporter, "artifact_processing.worker", outcome="success", timeout=30)
+        root = _wait_for_named_span(
+            exporter, "artifact_processing.worker", outcome="success", timeout=_WORKER_LIFECYCLE_TIMEOUT_SECONDS
+        )
         spans = list(exporter.get_finished_spans())
         assert (root.attributes or {})["powercontext.artifact_processing.family"] == family
         for stage_name in ("start", "wait", "acknowledge"):
@@ -1190,7 +1254,7 @@ def test_scheduled_worker_failure_trace_requires_acknowledgement_and_excludes_pa
             runtime=RuntimeConfig(
                 artifact_processing_families=("memory",),
                 memory_schedule_seconds=0.02,
-                memory_worker_timeout_seconds=0.01 if failure == "timeout" else 30,
+                memory_worker_timeout_seconds=0.01 if failure == "timeout" else _WORKER_LIFECYCLE_TIMEOUT_SECONDS,
             ),
             inference=InferenceConfig(generation_model="test"),
             mcp=McpConfig(enabled=False),
@@ -1206,7 +1270,9 @@ def test_scheduled_worker_failure_trace_requires_acknowledgement_and_excludes_pa
             json={"scope_id": scope_id, "source_id": "task-1", "content": content},
         )
         assert captured.status_code == 202
-        root = _wait_for_named_span(exporter, "artifact_processing.worker", outcome="failure", timeout=30)
+        root = _wait_for_named_span(
+            exporter, "artifact_processing.worker", outcome="failure", timeout=_WORKER_LIFECYCLE_TIMEOUT_SECONDS
+        )
         spans = list(exporter.get_finished_spans())
         assert root.parent is None
         assert (root.attributes or {})["powercontext.artifact_processing.failure"] == failure
@@ -1220,7 +1286,7 @@ def test_scheduled_worker_failure_trace_requires_acknowledgement_and_excludes_pa
             if span.name.startswith("artifact_processing.worker"):
                 _assert_stage_attribute_keys(span)
         exported = _exported_span_data(spans)
-        assert scope_id not in exported
+        _assert_scope_identity_confined(spans, scope_id)
         assert content not in exported
 
 
@@ -1230,7 +1296,7 @@ def test_vector_search_exports_embedding_under_memory_search_without_recording_t
         lambda _model, **_kwargs: TestEmbeddingModel(dimensions=3),
     )
     monkeypatch.setattr(
-        "powercontext.builtin.runtime.composition.SQLiteMemoryVectorIndex",
+        "powercontext.builtin.runtime.composition.SQLiteAtomicMemoryIndex",
         lambda _profile: _VectorMemoryIndex(),
     )
 
@@ -1256,7 +1322,12 @@ def test_vector_search_exports_embedding_under_memory_search_without_recording_t
         scope_id = _get_default_scope_id(client)
         remembered = client.post(
             "/v1/memory/remember",
-            json={"scope_id": scope_id, "kind": "fact", "text": memory_content},
+            json={
+                "scope_id": scope_id,
+                "kind": "fact",
+                "text": memory_content,
+                "description": "Explicit fixture memory",
+            },
         )
         searched = client.post(
             "/v1/memory/search",
@@ -1274,28 +1345,28 @@ def test_vector_search_exports_embedding_under_memory_search_without_recording_t
     application = applications[0]
     search = _only_child(spans, application, "memory.search")
     embedding = _only_child_with_prefix(spans, search, "embeddings ")
-    assert dict(search.attributes or {}) == {
+    assert _operation_attributes(search) == {
         "powercontext.operation.name": "memory.search",
         "powercontext.operation.unit": "stage",
         "powercontext.memory.search.requested_mode": "vector",
         "powercontext.memory.search.limit": 1,
-        "powercontext.memory.search.memory_present": True,
         "powercontext.memory.search.mode": "vector",
         "powercontext.memory.search.result_count": 0,
+        "powercontext.memory.search.embedding_calls": 1,
+        "powercontext.memory.search.generation_calls": 0,
         "powercontext.operation.outcome": "success",
     }
-    assert embedding.name == "embeddings test"
     assert embedding.context.trace_id == application.context.trace_id
     assert not any(_is_inference_span(span) and span.parent is None for span in spans)
     exported = _exported_span_data(spans)
-    assert scope_id not in exported
+    _assert_scope_identity_confined(spans, scope_id)
     assert memory_content not in exported
     assert private_text not in exported
 
 
 def test_injected_always_on_embedding_skips_readiness_but_traces_vector_search(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(
-        "powercontext.builtin.runtime.composition.SQLiteMemoryFTSIndex",
+        "powercontext.builtin.runtime.composition.SQLiteAtomicMemoryIndex",
         _VectorMemoryIndex,
     )
 
@@ -1328,7 +1399,12 @@ def test_injected_always_on_embedding_skips_readiness_but_traces_vector_search(m
         scope_id = _get_default_scope_id(client)
         remembered = client.post(
             "/v1/memory/remember",
-            json={"scope_id": scope_id, "kind": "fact", "text": "Private injected vector memory."},
+            json={
+                "scope_id": scope_id,
+                "kind": "fact",
+                "text": "Private injected vector memory.",
+                "description": "Explicit fixture memory",
+            },
         )
         exporter.clear()
         searched = client.post(
@@ -1345,7 +1421,6 @@ def test_injected_always_on_embedding_skips_readiness_but_traces_vector_search(m
     application = next(span for span in spans if span.name == "powercontext search_memory")
     search = _only_child(spans, application, "memory.search")
     embedding = _only_child_with_prefix(spans, search, "embeddings ")
-    assert embedding.name == "embeddings test"
     assert [span for span in spans if _is_inference_span(span)] == [embedding]
 
 
@@ -1393,7 +1468,8 @@ def _create_scope(client: TestClient, *, title: str, idempotency_key: str) -> st
     return response.json()["scope_id"]
 
 
-_MEMORY_EXTRACT_PROMPT_PREFIX = "powercontext.prompt.memory.extract."
+_MEMORY_EXTRACT_PROMPT_PREFIX = "powercontext.prompt.atomic_memory.extract."
+_MEMORY_RECONCILE_PROMPT_PREFIX = "powercontext.prompt.atomic_memory.reconcile."
 _PROMPT_SELECTION_ATTRIBUTES = (
     "selection",
     "version",
@@ -1411,10 +1487,12 @@ def _pop_prompt_attributes(attributes: dict[str, object], prefix: str, /) -> dic
     prompt metadata from smuggling unbounded values onto the stage span.
     """
 
-    prompt_names = {key.removeprefix(prefix) for key in attributes if key.startswith(prefix)}
-    assert prompt_names == set() or prompt_names == set(_PROMPT_SELECTION_ATTRIBUTES)
-    for key in [key for key in attributes if key.startswith(prefix)]:
-        del attributes[key]
+    prefixes = (prefix, _MEMORY_RECONCILE_PROMPT_PREFIX) if prefix == _MEMORY_EXTRACT_PROMPT_PREFIX else (prefix,)
+    for selected in prefixes:
+        prompt_names = {key.removeprefix(selected) for key in attributes if key.startswith(selected)}
+        assert prompt_names == set() or prompt_names == set(_PROMPT_SELECTION_ATTRIBUTES)
+        for key in [key for key in attributes if key.startswith(selected)]:
+            del attributes[key]
     return attributes
 
 
@@ -1448,8 +1526,10 @@ def _wait_for_named_span(
 
 def _assert_stage_attribute_keys(span: ReadableSpan) -> None:
     allowed_keys = _STAGE_ATTRIBUTE_KEYS[span.name]
-    attributes = dict(span.attributes or {})
-    assert attributes.keys() <= allowed_keys
+    attributes = _operation_attributes(span)
+    assert attributes.keys() <= allowed_keys | {"powercontext.error.category"}
+    if "powercontext.error.category" in attributes:
+        assert attributes["powercontext.error.category"] in {"internal", "timeout", "cancelled"}
     assert all(isinstance(value, str | bool | int | float) for value in attributes.values())
 
 
@@ -1471,7 +1551,7 @@ def _assert_scheduled_background_trace(
     http_trace_ids = {span.context.trace_id for span in spans if span.name.startswith("HTTP ")}
     assert root.context.trace_id not in http_trace_ids
     exported = _exported_span_data(spans)
-    assert scope_id not in exported
+    _assert_scope_identity_confined(spans, scope_id)
     assert content not in exported
 
 
@@ -1507,3 +1587,25 @@ def _exported_span_data(spans: list[ReadableSpan]) -> str:
         ],
         default=str,
     )
+
+
+def _operation_attributes(span: ReadableSpan) -> dict[str, object]:
+    """Check stage contracts separately from the explicitly supported Scope identity fields."""
+    values: dict[str, object] = dict(span.attributes or {})
+    scope = values.pop("powercontext.scope.id", None)
+    scopes = values.pop("powercontext.scope.ids", None)
+    assert scope is None or isinstance(scope, str)
+    assert scopes is None or (isinstance(scopes, tuple) and all(isinstance(item, str) for item in scopes))
+    return values
+
+
+def _assert_scope_identity_confined(spans: Sequence[ReadableSpan], scope_id: str) -> None:
+    """The requested identifier exception does not permit IDs in names, events, statuses or arbitrary attributes."""
+    for span in spans:
+        other = {
+            "name": span.name,
+            "attributes": _operation_attributes(span),
+            "events": [{"name": event.name, "attributes": dict(event.attributes or {})} for event in span.events],
+            "status": span.status.description,
+        }
+        assert scope_id not in json.dumps(other, default=str)

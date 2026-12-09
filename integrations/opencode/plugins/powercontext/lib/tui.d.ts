@@ -48,6 +48,9 @@ interface ResolvedConfig {
   allowInsecureHttp: boolean;
   scopeId: string | undefined;
   authorization: string | undefined;
+  promptRecall: boolean;
+  /** The OpenCode provider that routes model requests through the gateway; only it receives the Scope header. */
+  gatewayProvider: string | undefined;
   capturePrompts: boolean;
   requestTimeoutMs: number;
   httpBudgetMs: number;

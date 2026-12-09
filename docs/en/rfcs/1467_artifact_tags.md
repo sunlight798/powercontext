@@ -1,3 +1,8 @@
+---
+title: "RFC 1467: Unified Artifact tags"
+description: A proposal for mutable Scope-local tags, exact membership filters, and conditional updates without changing Artifact content revisions.
+---
+
 - Proposal Name: `unified_artifact_tags`
 - Start Date: 2026-09-05
 - RFC PR: [oceanbase/powercontext#1467](https://github.com/oceanbase/powercontext/pull/1467)
@@ -234,7 +239,7 @@ A submitted tag must satisfy all of the following:
 - it has no leading or trailing whitespace;
 - it contains no Unicode control, surrogate, or unassigned code point;
 - its normalized key is at most 128 Unicode code points; and
-- the complete submitted set contains at most 32 tags.
+- the complete submitted set contains at most the deployment's effective Artifact tag limit (32 by default, ceiling 256).
 
 PowerContext preserves the submitted value as `tag` for display. It computes `tag_key` by applying Unicode NFC and
 then Unicode default case folding. It does not collapse internal whitespace, split punctuation, parse `/`, translate,

@@ -20,52 +20,41 @@ from __future__ import annotations
 import json
 import sys
 from decimal import ROUND_HALF_UP, Decimal
+from http.client import HTTPException
 from pathlib import Path
 from time import monotonic
-from typing import Any
+from typing import Any, cast
 from urllib.error import HTTPError
 from urllib.request import Request
 
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-_SCRIPTS_ROOT = _PLUGIN_ROOT / "scripts"
 sys.path.insert(0, str(_PLUGIN_ROOT))
-sys.path.insert(0, str(_SCRIPTS_ROOT))
 
-from hooks.diagnostics import should_emit as _should_emit_diagnostic  # noqa: E402
-from hooks.recall import (  # noqa: E402
+from codex_host import CODEX  # noqa: E402
+from plugin_version import PLUGIN_VERSION  # noqa: E402
+from powercontext_lifecycle.scope_binding import resolve_scope_id  # noqa: E402
+from powercontext_lifecycle.scope_binding_errors import (  # noqa: E402
+    ScopeBindingRejectedError,
+    ScopeBindingStatusError,
+    ScopeBindingUnavailableError,
+)
+from powercontext_lifecycle.transport import open_bounded  # noqa: E402
+from powercontext_lifecycle.user_prompt_submit import (  # noqa: E402
     _decode_error_code,
     _HttpStatusError,
     _read_response,
     _remaining_time,
     _ServerUnavailableError,
 )
-from scope_binding import (  # noqa: E402
-    ScopeBindingRejectedError,
-    ScopeBindingStatusError,
-    ScopeBindingUnavailableError,
-    open_bounded,
-    resolve_scope_id,
-)
-from settings import CodexPluginSettings  # noqa: E402
+from settings import CodexPluginSettings, host_bounded_http_budget  # noqa: E402
 
-_COMPONENT = "powercontext.codex.token_savings"
-_USER_AGENT = "powercontext-codex-token-savings/0.3.0"
+_COMPONENT = f"{CODEX.component}.token_savings"
+_USER_AGENT = f"powercontext-codex-token-savings/{PLUGIN_VERSION}"
 _REQUEST_HEADERS = {
     "Accept": "application/json",
     "Content-Type": "application/json",
     "User-Agent": _USER_AGENT,
 }
-# The Stop entry has a 10-second host deadline (hooks.json). Keep
-# the internal HTTP budget below it so uv/Python start-up and the bounded output
-# fit inside the host limit instead of being killed mid-request.
-_HOST_TIMEOUT_SECONDS = 10.0
-_STARTUP_AND_OUTPUT_MARGIN_SECONDS = 2.0
-
-
-def stop_http_budget(configured_seconds: float) -> float:
-    """Bound the Stop hook's HTTP budget below the host process deadline."""
-
-    return min(configured_seconds, _HOST_TIMEOUT_SECONDS - _STARTUP_AND_OUTPUT_MARGIN_SECONDS)
 
 
 def compact_tokens(value: int) -> str:
@@ -86,8 +75,8 @@ def _scaled(value: float, suffix: str) -> str:
     return f"{rounded:.{digits}f}".removesuffix(".0") + suffix
 
 
-def token_reduction(value: object) -> int | None:
-    """Return a validated signed reduction from one scoped-statistics response."""
+def _validated_totals(value: object) -> dict[str, Any] | None:
+    """Return the validated recall totals of one scoped-statistics response."""
 
     if not isinstance(value, dict):
         return None
@@ -110,7 +99,29 @@ def token_reduction(value: object) -> int | None:
     reduction = totals.get("token_reduction")
     if not isinstance(reduction, int) or isinstance(reduction, bool):
         return None
-    return reduction
+    return cast("dict[str, Any]", totals)
+
+
+def token_reduction(value: object) -> int | None:
+    """Return a validated signed reduction from one scoped-statistics response."""
+
+    totals = _validated_totals(value)
+    return None if totals is None else totals["token_reduction"]
+
+
+def measured_reduction(value: object) -> int | None:
+    """Return the reduction to display, or ``None`` when the window measured nothing.
+
+    A window with no comparable preparations holds no estimate — estimation is
+    disabled, or the period had nothing comparable to measure — so it must read as
+    unavailable rather than as a measured zero. A window with comparable
+    preparations still reports a genuine zero reduction.
+    """
+
+    totals = _validated_totals(value)
+    if totals is None or totals["comparable_preparations"] == 0:
+        return None
+    return totals["token_reduction"]
 
 
 def savings_phrase(reduction: int | None, suffix: str) -> str:
@@ -124,8 +135,8 @@ def format_message(today: object, month: object) -> str:
     """Render the same two-window compression proxy used by OpenCode."""
 
     return (
-        f"PowerContext · {savings_phrase(token_reduction(today), 'today')}"
-        f" · {savings_phrase(token_reduction(month), 'in 30d')}"
+        f"PowerContext · {savings_phrase(measured_reduction(today), 'today')}"
+        f" · {savings_phrase(measured_reduction(month), 'in 30d')}"
     )
 
 
@@ -152,9 +163,14 @@ def _load_stats(settings: CodexPluginSettings, scope_id: str, period: str, *, de
         with open_bounded(request, timeout=_remaining_time(request_deadline)) as response:
             result = json.loads(_read_response(response, deadline=request_deadline, chunk_bytes=1))
     except HTTPError as error:
-        code = _decode_error_code(_read_response(error, deadline=request_deadline, chunk_bytes=1))
-        raise _HttpStatusError(error.code, "/v1/stats", code) from error
-    except (TimeoutError, OSError) as error:
+        try:
+            error_body = _read_response(error, deadline=request_deadline, chunk_bytes=1)
+        except (OSError, HTTPException) as failure:
+            # A stalled, reset, or truncated body is a transport failure, as it is for a successful response.
+            raise _ServerUnavailableError from failure
+        raise _HttpStatusError(error.code, "/v1/stats", _decode_error_code(error_body)) from error
+    except (OSError, HTTPException) as error:
+        # http.client reports a truncated or malformed response as HTTPException, not OSError.
         raise _ServerUnavailableError from error
     if not isinstance(result, dict) or token_reduction(result) is None:
         raise TypeError
@@ -190,27 +206,23 @@ def _emit_failure(error: BaseException, *, emitted: set[str], events: list[dict[
         _append_event("authentication_failed", {}, recovery=None, emitted=emitted, events=events)
         return
     if isinstance(error, ScopeBindingStatusError):
-        if error.status == 503:
-            _append_event(
-                "server_unavailable",
-                {"http_status": error.status},
-                recovery="powercontext doctor",
-                emitted=emitted,
-                events=events,
-            )
-        elif error.status == 404 and error.path == "/v1/scope-bindings/resolve":
+        if error.status == 404 and error.path == "/v1/scope-bindings/resolve" and error.code is None:
             _append_event(
                 "version_mismatch", {"http_status": error.status}, recovery=None, emitted=emitted, events=events
             )
         else:
-            _append_event(
-                "invalid_response", {"http_status": error.status}, recovery=None, emitted=emitted, events=events
-            )
+            fields: dict[str, object] = {"http_status": error.status}
+            if error.code is not None:
+                fields["error_code"] = error.code
+            _append_event("invalid_response", fields, recovery=None, emitted=emitted, events=events)
         return
     if isinstance(error, (ScopeBindingUnavailableError, _ServerUnavailableError, TimeoutError)):
+        status_fields: dict[str, object] = {}
+        if isinstance(error, ScopeBindingUnavailableError) and error.status is not None:
+            status_fields["http_status"] = error.status
         _append_event(
             "server_unavailable",
-            {},
+            status_fields,
             recovery="powercontext doctor",
             emitted=emitted,
             events=events,
@@ -230,7 +242,7 @@ def _append_event(
     if outcome in emitted:
         return
     emitted.add(outcome)
-    if not _should_emit_diagnostic(outcome):
+    if not CODEX.diagnostics.should_emit(outcome):
         return
     event: dict[str, object] = {"component": _COMPONENT, "event": "status", "outcome": outcome}
     event.update(fields)
@@ -262,7 +274,7 @@ def main(settings: CodexPluginSettings | None = None) -> int:
         if not isinstance(cwd, str) or not cwd.strip():
             return 0
         settings = CodexPluginSettings() if settings is None else settings
-        http_deadline = monotonic() + stop_http_budget(settings.http_budget_seconds)
+        http_deadline = monotonic() + host_bounded_http_budget(settings.http_budget_seconds)
         session_id = next(
             (
                 value
@@ -275,9 +287,10 @@ def main(settings: CodexPluginSettings | None = None) -> int:
         events: list[dict[str, object]] = []
         try:
             scope_id = resolve_scope_id(
+                CODEX,
                 cwd,
                 session_id=session_id,
-                settings=settings,
+                settings=settings.scope_binding_settings(),
                 deadline=http_deadline,
             )
             today = _load_stats(settings, scope_id, "today", deadline=http_deadline)

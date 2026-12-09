@@ -15,7 +15,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -26,10 +26,13 @@ const ENV_KEYS = [
   'POWERCONTEXT_OPENCODE_BASE_URL',
   'POWERCONTEXT_OPENCODE_SCOPE_ID',
   'POWERCONTEXT_OPENCODE_AUTHORIZATION',
+  'POWERCONTEXT_OPENCODE_PROMPT_RECALL',
+  'POWERCONTEXT_OPENCODE_GATEWAY_PROVIDER',
   'POWERCONTEXT_OPENCODE_CAPTURE_PROMPTS',
   'POWERCONTEXT_OPENCODE_FLUSH_ON_CAPTURE',
   'POWERCONTEXT_OPENCODE_ACTIVATION_PROBE_PATH',
   'POWERCONTEXT_OPENCODE_ACTIVATION_PROBE_NONCE',
+  'OPENCODE_CONFIG_DIR',
 ] as const
 
 function pluginInput(sessionDirectories: Map<string, string> = new Map([['session-1', '/tmp/project']])) {
@@ -65,6 +68,15 @@ function bindingResponse(url: string, body: any): Response | undefined {
     return Response.json({ key: body.key, scope_id: body.scope_id })
   }
   return undefined
+}
+
+async function modelHeaders(hooks: any, providerID: string, sessionID = 'session-1') {
+  const output = { headers: {} as Record<string, string> }
+  await hooks['chat.headers']?.(
+    { sessionID, agent: 'build', model: { id: 'model', providerID }, provider: { info: { id: providerID } }, message: {} },
+    output,
+  )
+  return output.headers
 }
 
 afterEach(() => {
@@ -120,7 +132,7 @@ describe('PowerContextPlugin', () => {
 
     expect(incoming.parts).toHaveLength(2)
     expect(incoming.parts[1]).toMatchObject({ synthetic: true, messageID: 'msg-1', sessionID: 'session-1' })
-    expect(incoming.parts[1]?.text).toContain('Parser decision')
+    expect(incoming.parts[1]?.text).toBe('PowerContext host-supplied context.\n\nParser decision: preserve the public token shape.')
     expect(calls.map((call) => call.url)).toEqual([
       'http://127.0.0.1:8000/v1/scope-bindings/resolve',
       'http://127.0.0.1:8000/v1/context/prepare',
@@ -128,6 +140,107 @@ describe('PowerContextPlugin', () => {
     ])
     expect(calls[2]?.body.source_id).toMatch(/^opencode-user-prompt:/)
     expect(calls[2]?.body.metadata.origin).toBe('opencode')
+  })
+
+  it('captures without preparing or injecting context when prompt recall is disabled', async () => {
+    process.env.POWERCONTEXT_OPENCODE_SCOPE_ID = 'project:test'
+    process.env.POWERCONTEXT_OPENCODE_PROMPT_RECALL = 'false'
+    const calls: Array<{ url: string; body: any }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      calls.push({ url, body })
+      return bindingResponse(url, body) ?? Response.json({ position: 7 }, { status: 202 })
+    }))
+
+    const hooks = await PowerContextPlugin(pluginInput())
+    const incoming = userMessage()
+    await hooks['chat.message']?.(
+      { sessionID: 'session-1', messageID: 'msg-1' },
+      { message: incoming.info, parts: incoming.parts } as any,
+    )
+    await hooks['experimental.chat.messages.transform']?.({}, { messages: [incoming] } as any)
+
+    expect(incoming.parts).toHaveLength(1)
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://127.0.0.1:8000/v1/scope-bindings/resolve',
+      'http://127.0.0.1:8000/v1/sources/content',
+    ])
+    expect(calls[1]?.body).toMatchObject({ scope_id: 'project:test', content: 'continue the parser work' })
+  })
+
+  it('authenticates with the credential that setup saved for the Server', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'powercontext-opencode-credential-'))
+    process.env.OPENCODE_CONFIG_DIR = directory
+    process.env.POWERCONTEXT_OPENCODE_BASE_URL = 'http://127.0.0.1:8000'
+    process.env.POWERCONTEXT_OPENCODE_SCOPE_ID = 'project:test'
+    process.env.POWERCONTEXT_OPENCODE_PROMPT_RECALL = 'false'
+    const credentials = join(directory, 'powercontext', 'credentials.json')
+    const calls: Array<{ url: string; authorization: string | null }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      const authorization = new Headers(init.headers).get('Authorization')
+      calls.push({ url, authorization })
+      if (authorization !== 'Bearer saved-token') return Response.json({ detail: 'unauthorized' }, { status: 401 })
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      return bindingResponse(url, body) ?? Response.json({ position: 7 }, { status: 202 })
+    }))
+    async function sendPrompt(): Promise<void> {
+      const hooks = await PowerContextPlugin(pluginInput())
+      const incoming = userMessage()
+      await expect(hooks['chat.message']?.(
+        { sessionID: 'session-1', messageID: 'msg-1' },
+        { message: incoming.info, parts: incoming.parts } as any,
+      )).resolves.toBeUndefined()
+    }
+    try {
+      await mkdir(join(directory, 'powercontext'))
+      await writeFile(credentials, JSON.stringify({
+        version: 1, server_url: 'http://127.0.0.1:8000', authorization: 'Bearer saved-token',
+      }))
+      await chmod(credentials, 0o600)
+      await sendPrompt()
+      expect(calls).toEqual([
+        { url: 'http://127.0.0.1:8000/v1/scope-bindings/resolve', authorization: 'Bearer saved-token' },
+        { url: 'http://127.0.0.1:8000/v1/sources/content', authorization: 'Bearer saved-token' },
+      ])
+
+      // Without a saved credential the plugin sends none, and the Server's refusal still fails open.
+      calls.length = 0
+      await rm(credentials)
+      await sendPrompt()
+      expect(calls).toEqual([{ url: 'http://127.0.0.1:8000/v1/scope-bindings/resolve', authorization: null }])
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('offers the prepare tool only while prompt recall is on', async () => {
+    const recall = Object.keys((await PowerContextPlugin(pluginInput())).tool ?? {})
+    expect(recall).toContain('pc_prepare_context')
+
+    // Behind the gateway a prepared-context tool result would make Core reject every later turn of the session.
+    process.env.POWERCONTEXT_OPENCODE_PROMPT_RECALL = 'false'
+    const gateway = Object.keys((await PowerContextPlugin(pluginInput())).tool ?? {})
+    expect(gateway).toEqual(recall.filter((name) => name !== 'pc_prepare_context'))
+    expect(gateway).toContain('pc_search')
+  })
+
+  it('sends no request for a prompt when prompt recall and capture are both disabled', async () => {
+    process.env.POWERCONTEXT_OPENCODE_SCOPE_ID = 'project:test'
+    process.env.POWERCONTEXT_OPENCODE_PROMPT_RECALL = 'false'
+    process.env.POWERCONTEXT_OPENCODE_CAPTURE_PROMPTS = 'false'
+    const fetch = vi.fn(async () => Response.json({}))
+    vi.stubGlobal('fetch', fetch)
+
+    const hooks = await PowerContextPlugin(pluginInput())
+    const incoming = userMessage()
+    await hooks['chat.message']?.(
+      { sessionID: 'session-1', messageID: 'msg-1' },
+      { message: incoming.info, parts: incoming.parts } as any,
+    )
+    await hooks['experimental.chat.messages.transform']?.({}, { messages: [incoming] } as any)
+
+    expect(incoming.parts).toHaveLength(1)
+    expect(fetch).not.toHaveBeenCalled()
   })
 
   it('fails open when the Server is unavailable', async () => {
@@ -203,6 +316,82 @@ describe('PowerContextPlugin', () => {
     expect(calls.find((call) => call.url.endsWith('/v1/sources/content'))?.body.content).toBe('"preserve these quotes"')
   })
 
+  it('sends the end of a long prompt as the recall query and captures the whole prompt', async () => {
+    process.env.POWERCONTEXT_OPENCODE_SCOPE_ID = 'project:test'
+    const calls: Array<{ url: string; body: any }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      calls.push({ url, body: JSON.parse(String(init.body)) })
+      const binding = bindingResponse(url, calls.at(-1)?.body)
+      if (binding) return binding
+      if (url.endsWith('/v1/context/prepare')) {
+        return Response.json({
+          schema: 'powercontext.prepared-context.v1',
+          status: 'empty',
+          content: null,
+          content_bytes: 0,
+        })
+      }
+      return Response.json({ position: 7 }, { status: 202 })
+    }))
+    const hooks = await PowerContextPlugin(pluginInput())
+    const incoming = userMessage()
+    const prompt = `${'earlier context '.repeat(1_000)}Which service owns the retry?`
+    incoming.parts[0]!.text = prompt
+
+    await hooks['chat.message']?.(
+      { sessionID: 'session-1', messageID: 'msg-1' },
+      { message: incoming.info, parts: incoming.parts } as any,
+    )
+
+    expect(calls.find((call) => call.url.endsWith('/v1/context/prepare'))?.body.query).toBe(prompt.slice(-8_192))
+    expect(calls.find((call) => call.url.endsWith('/v1/sources/content'))?.body.content).toBe(prompt)
+  })
+
+  it('guides the agent to record a task outcome only at an actual boundary', async () => {
+    process.env.POWERCONTEXT_OPENCODE_SCOPE_ID = 'project:test'
+    const calls: Array<{ url: string; body: any }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body))
+      calls.push({ url, body })
+      return bindingResponse(url, body) ?? Response.json({ position: 7 }, { status: 202 })
+    }))
+    const hooks = await PowerContextPlugin(pluginInput())
+    const output = { system: ['Existing host guidance.'] }
+    await hooks['experimental.chat.system.transform']?.({ model: {} as never }, output)
+    expect(output.system[0]).toBe('Existing host guidance.')
+    const guidance = output.system.slice(1).join('\n')
+    expect(guidance).toContain('pc_task_outcome')
+    expect(guidance).toContain('actually complete or explicitly interrupted')
+    expect(guidance).toContain('intermediate turns')
+    for (const event of ['prompt boundary', 'Stop', 'session end']) expect(guidance).toContain(event)
+    expect(calls).toEqual([])
+
+    const ask = vi.fn(async () => undefined)
+    const outcome = {
+      schema: 'powercontext.task-outcome.v1', trust: 'untrusted_observation',
+      objective: 'Fix the parser', status: 'succeeded', summary: 'The parser fix passed validation.',
+      observations: [{ text: 'The regression passes.', basis: 'declared', evidence: [] }],
+      checks: [], produced_artifacts: [], remaining_work: [],
+    }
+    const result = await hooks.tool?.pc_task_outcome?.execute(
+      { source_id: 'parser-fix-outcome', outcome },
+      {
+        sessionID: 'session-1', messageID: 'msg-1', agent: 'build',
+        directory: '/tmp/project', worktree: '/tmp/project',
+        abort: new AbortController().signal, metadata: vi.fn(), ask,
+      },
+    )
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({
+      permission: 'powercontext', patterns: ['record_task_outcome'],
+    }))
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://127.0.0.1:8000/v1/scope-bindings/resolve',
+      'http://127.0.0.1:8000/v1/work/outcomes/record',
+    ])
+    expect(calls[1]?.body).toEqual({ scope_id: 'project:test', source_id: 'parser-fix-outcome', outcome })
+    expect(JSON.parse(String(result))).toMatchObject({ ok: true, status: 202 })
+  })
+
   it('asks before a durable tool operation', async () => {
     process.env.POWERCONTEXT_OPENCODE_SCOPE_ID = 'project:test'
     vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
@@ -228,6 +417,113 @@ describe('PowerContextPlugin', () => {
     expect(JSON.parse(String(result))).toMatchObject({ ok: true })
   })
 
+  it('puts an ask rule for its permission ahead of the user permission rules', async () => {
+    const hooks = await PowerContextPlugin(pluginInput())
+    const configure = async (permission?: unknown) => {
+      const config: any = permission === undefined ? {} : { permission }
+      await hooks.config?.(config)
+      return config.permission
+    }
+    // OpenCode applies the last matching rule, so each rule the user configures still decides what it matches.
+    expect(await configure()).toEqual({ 'powercontex?': 'ask' })
+    const rules = { bash: 'ask', powercontext: { commit_handoff: 'allow' }, '*': 'deny' }
+    expect(Object.entries(await configure(rules))).toEqual([['powercontex?', 'ask'], ...Object.entries(rules)])
+    const configured = await configure({ powercontext: 'allow' })
+    expect(Object.entries(await configure(configured))).toEqual([['powercontex?', 'ask'], ['powercontext', 'allow']])
+    // A user rule under the default's key keeps it, and the default takes the next key that matches the permission.
+    const wildcard = { 'powercontex?': { commit_handoff: 'allow' } }
+    const kept = await configure(wildcard)
+    expect(Object.entries(kept)).toEqual([['powerconte?t', 'ask'], ...Object.entries(wildcard)])
+    expect(Object.entries(await configure(kept))).toEqual(Object.entries(kept))
+    expect(await configure('allow')).toBe('allow')
+  })
+
+  it('captures a Working Note through the scoped operation', async () => {
+    process.env.POWERCONTEXT_OPENCODE_SCOPE_ID = 'project:test'
+    const calls: Array<{ url: string; body: any }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      calls.push({ url, body })
+      return bindingResponse(url, body) ?? Response.json({ status: 'accepted' }, { status: 202 })
+    }))
+    const hooks = await PowerContextPlugin(pluginInput())
+    const ask = vi.fn(async () => undefined)
+    const result = await hooks.tool?.pc_capture_working_note?.execute(
+      {
+        source_id: 'note-1',
+        content: 'Parser validation is still in progress.',
+        session_id: 'session-1',
+        note_kind: 'validation',
+        expires_at: '2030-01-02T00:00:00Z',
+      },
+      {
+        sessionID: 'session-1', messageID: 'msg-1', agent: 'build',
+        directory: '/tmp/project', worktree: '/tmp/project',
+        abort: new AbortController().signal, metadata: vi.fn(), ask,
+      },
+    )
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ permission: 'powercontext' }))
+    expect(calls.find((call) => call.url.endsWith('/v1/sources/working-notes'))?.body).toEqual({
+      source_id: 'note-1',
+      content: 'Parser validation is still in progress.',
+      session_id: 'session-1',
+      note_kind: 'validation',
+      expires_at: '2030-01-02T00:00:00Z',
+      scope_id: 'project:test',
+    })
+    expect(JSON.parse(String(result))).toMatchObject({ ok: true, status: 202 })
+  })
+
+  it('forwards advisory rollover reasons through both Handoff draft tools', async () => {
+    process.env.POWERCONTEXT_OPENCODE_SCOPE_ID = 'project:test'
+    const calls: Array<{ url: string; body: any }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body))
+      calls.push({ url, body })
+      return bindingResponse(url, body) ?? Response.json({ ok: true })
+    }))
+    const hooks = await PowerContextPlugin(pluginInput())
+    const boundarySource = { name: 'content', source_id: 'turn-1' }
+    const reasons = ['host_context_budget', 'context_quality']
+    const context = {
+      sessionID: 'session-1',
+      messageID: 'msg-1',
+      agent: 'build',
+      directory: '/tmp/project',
+      worktree: '/tmp/project',
+      abort: new AbortController().signal,
+      metadata: vi.fn(),
+      ask: vi.fn(async () => undefined),
+    }
+
+    await hooks.tool?.pc_handoff_activate?.execute({
+      boundary_source: boundarySource,
+      objective: 'Continue in a fresh session.',
+      rollover_reasons: reasons,
+    }, context)
+    await hooks.tool?.pc_handoff_prepare?.execute({
+      objective: 'Continue in a fresh session.',
+      evidence: [{ kind: 'source', source_ref: boundarySource }],
+      rollover_reasons: reasons,
+    }, context)
+
+    expect(calls.filter((call) => call.url.includes('/v1/handoff/'))).toEqual([
+      { url: 'http://127.0.0.1:8000/v1/handoff/activate', body: {
+        boundary_source: boundarySource,
+        objective: 'Continue in a fresh session.',
+        evidence: [],
+        rollover_reasons: reasons,
+        scope_id: 'project:test',
+      } },
+      { url: 'http://127.0.0.1:8000/v1/handoff/prepare', body: {
+        objective: 'Continue in a fresh session.',
+        evidence: [{ kind: 'source', source_ref: boundarySource }],
+        rollover_reasons: reasons,
+        scope_id: 'project:test',
+      } },
+    ])
+  })
+
   it('does not send secret-shaped prompts', async () => {
     process.env.POWERCONTEXT_OPENCODE_SCOPE_ID = 'project:test'
     const fetchMock = vi.fn(async () => Response.json({
@@ -245,6 +541,7 @@ describe('PowerContextPlugin', () => {
       { message: incoming.info, parts: incoming.parts } as any,
     )
     expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(fetchMock.mock.calls)).not.toContain('sk-1234567890')
   })
 
   it('resolves automatic scope and capture cwd per OpenCode session', async () => {
@@ -352,7 +649,6 @@ describe('PowerContextPlugin', () => {
       expect(prepared[2]?.body.scope_id).toBe(prepared[0]?.body.scope_id)
       const captured = calls.filter((call) => call.url.endsWith('/v1/sources/content'))
       expect(captured.map((call) => call.body.metadata.cwd)).toEqual([firstProject, firstProject, secondProject])
-      expect(input.client.session.get).toHaveBeenCalledTimes(3)
     } finally {
       await rm(firstProject, { recursive: true, force: true })
       await rm(secondProject, { recursive: true, force: true })
@@ -398,7 +694,82 @@ describe('PowerContextPlugin', () => {
       '/tmp/project-before-delete',
       '/tmp/project-after-delete',
     ])
-    expect(input.client.session.get).toHaveBeenCalledTimes(2)
+  })
+
+  it('sends the session Scope only to the gateway provider while prompt recall is off', async () => {
+    process.env.POWERCONTEXT_OPENCODE_PROMPT_RECALL = 'false'
+    process.env.POWERCONTEXT_OPENCODE_CAPTURE_PROMPTS = 'false'
+    process.env.POWERCONTEXT_OPENCODE_GATEWAY_PROVIDER = 'powercontext-gateway'
+    const calls: Array<{ url: string; body: any }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      calls.push({ url, body: JSON.parse(String(init.body)) })
+      return bindingResponse(url, calls.at(-1)?.body) ?? Response.json({}, { status: 404 })
+    }))
+    const hooks = await PowerContextPlugin(pluginInput())
+
+    expect(await modelHeaders(hooks, 'powercontext-gateway')).toEqual({ 'X-PowerContext-Scope-ID': 'default-scope' })
+    expect(await modelHeaders(hooks, 'openai')).toEqual({})
+    expect(await modelHeaders(hooks, 'powercontext-gateway')).toEqual({ 'X-PowerContext-Scope-ID': 'default-scope' })
+    // The Session keeps the Scope it resolved first, so every request of the Session selects the same Scope.
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://127.0.0.1:8000/v1/scope-bindings/resolve',
+      'http://127.0.0.1:8000/v1/scope-bindings',
+    ])
+
+    process.env.POWERCONTEXT_OPENCODE_PROMPT_RECALL = 'true'
+    expect(await modelHeaders(await PowerContextPlugin(pluginInput()), 'powercontext-gateway')).toEqual({})
+  })
+
+  it('sends no Scope header without a configured gateway provider', async () => {
+    process.env.POWERCONTEXT_OPENCODE_PROMPT_RECALL = 'false'
+    const fetchMock = vi.fn(async () => Response.json({}))
+    vi.stubGlobal('fetch', fetchMock)
+    const hooks = await PowerContextPlugin(pluginInput())
+
+    expect(await modelHeaders(hooks, 'powercontext-gateway')).toEqual({})
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('sends no Scope header and keeps the request when the session Scope cannot be resolved', async () => {
+    process.env.POWERCONTEXT_OPENCODE_PROMPT_RECALL = 'false'
+    process.env.POWERCONTEXT_OPENCODE_GATEWAY_PROVIDER = 'powercontext-gateway'
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 'unavailable' }, { status: 503 })))
+    const input = pluginInput()
+    const hooks = await PowerContextPlugin(input)
+
+    expect(await modelHeaders(hooks, 'powercontext-gateway')).toEqual({})
+    expect(await modelHeaders(await PowerContextPlugin(pluginInput(new Map())), 'powercontext-gateway')).toEqual({})
+    expect(input.client.app.log).toHaveBeenCalledWith({
+      body: expect.objectContaining({ level: 'warn', message: JSON.stringify({ event: 'gateway_scope', outcome: 'failed' }) }),
+    })
+  })
+
+  it('sends no Scope header and warns once per Session for a Scope ID the gateway header cannot carry', async () => {
+    process.env.POWERCONTEXT_OPENCODE_PROMPT_RECALL = 'false'
+    process.env.POWERCONTEXT_OPENCODE_GATEWAY_PROVIDER = 'powercontext-gateway'
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => (
+      bindingResponse(url, JSON.parse(String(init.body))) ?? Response.json({}, { status: 404 })
+    )))
+
+    for (const scopeId of ['team,alpha', '团队']) {
+      process.env.POWERCONTEXT_OPENCODE_SCOPE_ID = scopeId
+      const input = pluginInput()
+      const hooks = await PowerContextPlugin(input)
+
+      expect(await modelHeaders(hooks, 'powercontext-gateway')).toEqual({})
+      expect(await modelHeaders(hooks, 'powercontext-gateway')).toEqual({})
+      const warnings = input.client.app.log.mock.calls
+        .map(([request]: any) => request.body)
+        .filter((body: any) => body.level === 'warn')
+      expect(warnings).toEqual([expect.objectContaining({
+        message: JSON.stringify({ event: 'gateway_scope', outcome: 'skipped', reason: 'scope_id_unsupported' }),
+      })])
+      expect(JSON.stringify(input.client.app.log.mock.calls)).not.toContain(scopeId)
+    }
+
+    process.env.POWERCONTEXT_OPENCODE_SCOPE_ID = 'project:test'
+    expect(await modelHeaders(await PowerContextPlugin(pluginInput()), 'powercontext-gateway'))
+      .toEqual({ 'X-PowerContext-Scope-ID': 'project:test' })
   })
 
   it('fails open when the OpenCode session directory is unavailable', async () => {

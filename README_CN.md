@@ -1,57 +1,154 @@
-# PowerContext
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-hero-zh-dark.gif" />
+    <img src="docs/assets/readme-hero-zh-light.gif" width="100%" alt="PowerContext 在 SWE-bench Pro 同 24 题上的对比：两组解出相同的 16 题。Token 从 2641 万降到 1781 万，减少 32.57%，其中解题 1577 万、记忆生成 204 万。仅解题 Token 减少 40.30%；计入记忆生成后估算模型成本降低 15.42%；单题最高 Token 降幅 63.49%。" />
+  </picture>
+</p>
 
-为人和 Agent 交接并继续工作而生的上下文。
+<h3 align="center">面向 AI Agent 的开源上下文服务</h3>
+<p align="center">
+  让 Agent 少走弯路、少花 Token。<br />
+  <a href="#使用场景">任务交接</a> · <a href="#使用场景">多 Agent 共享</a> · <a href="#使用场景">企业知识库</a> · <a href="#使用场景">用户画像</a> · <a href="https://powercontext.oceanbase.io/zh/docs/workflows/review-dream-revisions/">Dream 自进化</a> · <a href="#可追溯与可管控">Scope 隔离</a> · <a href="#记忆规则每个-scope-自己定">按 Scope 定制记忆规则</a> · <a href="#复用已有订阅">复用已有订阅</a>，都在同一个服务里。
+</p>
 
-[![PyPI version](https://img.shields.io/pypi/v/powercontext)](https://pypi.org/project/powercontext/)
-[![License Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Discord](https://img.shields.io/badge/Discord-community-5865F2?logo=discord&logoColor=white)](https://discord.com/invite/74cF8vbNEs)
+<p align="center">
+  <a href="#powercontext-是什么">是什么</a> &nbsp;·&nbsp;
+  <a href="#为什么选-powercontext">为什么</a> &nbsp;·&nbsp;
+  <a href="#使用场景">场景</a> &nbsp;·&nbsp;
+  <a href="#架构">架构</a> &nbsp;·&nbsp;
+  <a href="#快速开始"><b>快速开始</b></a> &nbsp;·&nbsp;
+  <a href="#生态">生态</a> &nbsp;·&nbsp;
+  <a href="#最新动态">最新动态</a> &nbsp;·&nbsp;
+  <a href="https://powercontext.oceanbase.io/zh/docs/">文档</a> &nbsp;·&nbsp;
+  <a href="#社区">飞书群</a> &nbsp;·&nbsp;
+  <a href="https://discord.com/invite/74cF8vbNEs">Discord</a>
+</p>
+<p align="center">
+  <a href="README.md">English</a> · <a href="README_CN.md">中文</a> · <a href="README_JP.md">日本語</a> &nbsp; / &nbsp;
+  <a href="https://pypi.org/project/powercontext/">Python package</a> · <a href="LICENSE">Apache 2.0</a>
+</p>
 
-*[English](README.md) · [中文](README_CN.md) · [日本語](README_JP.md)*
+## PowerContext 是什么
 
-工作很少会由开始它的人或 Agent 独自完成。你把任务交给 Agent，Agent 推进一部分，之后可能由你或其他人接手。推理过程和当前状态却常常留在那段对话里。
+**PowerContext 帮助 Agent 和 Harness 管理上下文。** 它把对话、资料和工作记录整理成可检索、可更新、可追溯的知识，在需要时交给 Agent：
 
-PowerContext 让上下文跟随工作，跨越不同的对话。你回来时，可以看到已经发生了什么，并从当前进展继续。新的 Agent 也能从同一处接手。
+- **节省 Token：** 帮 Agent 找对代码、读对内容，减少完成任务所需的往返。[查看评测 →](#节省-token)
+- **多 Agent 协同：** 多个 Agent、会话和同事共用同一个 Scope 的记忆，用任务交接接续进度。[查看场景 →](#使用场景)
+- **自我进化：** Dream 根据过往依据提出记忆和提示词修订，经你审核后生效。[了解 Dream →](https://powercontext.oceanbase.io/zh/docs/workflows/review-dream-revisions/)
+- **准确可追溯：** 每条记忆都能追溯到来源证据和精确版本。[了解更多 →](#可追溯与可管控)
+- **按 Scope 定制：** 每个团队、项目或用户都可以有自己的记忆规则，并保留版本。[了解更多 →](#记忆规则每个-scope-自己定)
+- **安全可控：** 按 Scope 隔离数据和权限，生成的经验和技能经审核后才会被召回。[了解更多 →](#可追溯与可管控)
 
-![你和 Agent 交接工作，并基于已存储的上下文继续推进](docs/assets/readme-workflow.svg)
+可以直接运行服务，通过 HTTP、MCP、Python 或 Agent 集成接入，也可以将 Core 嵌入自己的应用。
 
-[网站](https://powercontext.oceanbase.io/zh/) · [完整安装流程](https://powercontext.oceanbase.io/zh/docs/get-started/quickstart/)
+<!-- 视频位置：30–60 秒真实录屏，展示 Agent 在第二个会话中接着第一个会话的进度工作。 -->
 
-PowerContext 1.0.0 包含交互式配置向导。下面的命令安装这一正式版本，并接入相同版本的 Agent 集成。
+## 为什么选 PowerContext
 
-## 从当前进展继续
+### 节省 Token
 
-你接手时，会先看到当前工作需要的上下文：已经确认的决定、约束、进展、证据和下一步。你可以从这里继续，也可以把工作交给其他人或 Agent，不需要重新翻阅全部记录。
+**Agent 每调用一次模型，都要把累积的上下文重新发送一遍。** 所以 PowerContext 优化的是完成整项任务的往返次数和总开销：帮 Agent 找对代码、读对内容、合并独立操作、只跑相关测试，减少重复探索和无效尝试。
 
-你决定哪些信息以后仍然有用，哪些内容需要随任务交给下一位接手者。PowerContext 把长期信息保存为 Memory，把当前目标和状态组织成 Handoff。你可以把能够复用的做法记录为 Experience 或 Skill。PowerContext 将每项内容限定在对应的工作范围内，并保留它的来源和历史版本。
+- **同 24 题，计入记忆生成：** Token 减少 **32.57%**，估算模型成本降低 **15.42%**，两组解出相同的 16 题。只看解题，Token 减少 40.30%；单题最高减少 63.49%。
+- **往返更少：** 在同一批题号的另一轮实验（OFF 对比 MS）中，主模型请求从 708 次降到 539 次，减少 **23.87%**。这一轮的配置与上面不同，两组数字不能合并计算。
+- **记忆生成也复用缓存：** 生成记忆要花 Token，上面的 32.57% 已经计入。网关模式下可以复用解题请求的上下文前缀，用 Codex 订阅时也一样；记录了缓存字段的记忆生成调用中，97% 的输入命中了缓存。
 
-## 安装、配置并接入 Agent
+本次评测采用**网关模式**，同时开启代码检索、工作指导和项目记忆：
 
-准备 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和你使用的 Agent CLI。
-需要 Python 3.11+，uv 可以按需安装。支持 macOS 和 Linux；Windows 支持为 `experimental`。
+<img src="docs/assets/readme-capabilities-zh.svg" width="100%" alt="代码检索：查找相关代码，检查代码是否已更新。工作指导：明确读取、修改和验证要求。项目记忆：保存项目决定，供后续会话使用。" />
 
-安装 1.0.0，然后在独立目录里打开交互式配置向导：
+[24 题评测：逐题结果与统计口径 →](docs/benchmarks/token-savings/README_CN.md) · [主模型请求次数 →](docs/benchmarks/token-savings/request-counts_CN.md) · [记忆提取的成本与质量 →](https://gist.github.com/jasper-yl/d02bfb7d9b45ca175bf74ad09cfa5ba4#file-01-report-zh-md)
+
+### 记忆规则，每个 Scope 自己定
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-prompt-rules-zh-dark.svg" />
+  <img src="docs/assets/readme-prompt-rules-zh-light.svg" width="100%" alt="同一个 PowerContext Server 中，法务团队、销售个人 Scope 和研发项目分别定制记忆提取、画像生成和记忆合并的提示词，各自保留版本；输出结构、权限、证据边界和敏感信息保护由服务端固定" />
+</picture>
+
+很多记忆服务按整个服务或项目配置提取规则。PowerContext 把记忆提取、记忆合并、画像生成和主题记忆的提示词做成 Scope 级的制品：每个团队、项目，甚至每位用户，都可以有自己的记忆规则。每次修改都保留版本，可以随时恢复；Dream 也可以根据过往依据提出修订，审核后生效。
+
+规则只决定"记什么、怎么整理"。输出结构、工具和权限，以及证据边界和敏感信息保护，都由服务端固定，改规则不会改坏系统。启用访问控制时，修改需要 Scope 管理权限；Dashboard 暂不提供编辑器，应用可以通过 API 把这项能力开放给自己的用户。[管理提示词 →](https://powercontext.oceanbase.io/zh/docs/workflows/manage-prompts/)
+
+### 可追溯与可管控
+
+- **有据可查：** 每条记忆都能追溯到来源证据和精确版本，并可定位到来源中的具体位置。
+- **任务结果：** Claude Code、Codex 和 OpenCode 每轮都会收到指引，在任务实际完成或明确中断时记录证据。
+- **改动经过审核：** 生成的经验和技能经审核后才会被召回；Dream 的修订由你批准后生效；过时的记忆可以停用，历史版本保留。
+- **边界清晰：** 按 Scope 隔离数据和访问权限；运行遥测不包含提示词、正文和模型响应。
+
+[审核候选内容 →](https://powercontext.oceanbase.io/zh/docs/workflows/review-candidates/) · [Scope 与访问控制 →](https://powercontext.oceanbase.io/zh/docs/workflows/scopes-and-access/)
+
+## 使用场景
+
+PowerContext 能接入编程 Agent、个人助理和办公 Agent，也能嵌入团队和企业自己的应用。
+
+<!-- Cards are generated by docs/assets/render_scenarios.py; keep the three READMEs aligned. -->
+**编程 Agent**
+
+<p align="center">
+  <a href="https://powercontext.oceanbase.io/zh/docs/workflows/memory-and-handoff/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scenarios/card-handoff-zh-dark.svg" /><img src="docs/assets/scenarios/card-handoff-zh-light.svg" width="49%" alt="换个会话，接着做：会话 1 留下已验证的进度和下一步，会话 2 直接接着做" /></picture></a>
+  <a href="https://powercontext.oceanbase.io/zh/docs/workflows/scopes-and-access/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scenarios/card-shared-zh-dark.svg" /><img src="docs/assets/scenarios/card-shared-zh-light.svg" width="49%" alt="多个 Agent，共用一份记忆：Codex、Claude Code、OpenCode 共用同一个 Scope 中的决定、约束和进度" /></picture></a>
+</p>
+
+**个人助理与办公 Agent**
+
+<p align="center">
+  <a href="https://powercontext.oceanbase.io/zh/docs/integrations/openclaw/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scenarios/card-assistant-zh-dark.svg" /><img src="docs/assets/scenarios/card-assistant-zh-light.svg" width="49%" alt="个人助理，记得你交代的事：OpenClaw 在长对话压缩前把要点存进记忆，第二天开新聊天也记得" /></picture></a>
+  <a href="https://powercontext.oceanbase.io/zh/docs/workflows/experience-and-skill-lifecycle/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scenarios/card-office-zh-dark.svg" /><img src="docs/assets/scenarios/card-office-zh-light.svg" width="49%" alt="办公流程，做过一次就会：第一次跑通的月度报表流程沉淀为技能，审核后下个月直接调用" /></picture></a>
+</p>
+
+**团队与企业应用**
+
+<p align="center">
+  <a href="https://github.com/oceanbase/powercontext/blob/master/docs/zh/docs/workflows/knowledge-base.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scenarios/card-knowledge-zh-dark.svg" /><img src="docs/assets/scenarios/card-knowledge-zh-light.svg" width="49%" alt="公司文档，Agent 查得到：导入 Markdown 和图片作为知识库，检索结果指向文档的具体章节" /></picture></a>
+  <a href="https://powercontext.oceanbase.io/zh/docs/workflows/use-profiles/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scenarios/card-users-zh-dark.svg" /><img src="docs/assets/scenarios/card-users-zh-light.svg" width="49%" alt="你的应用，记住每一位用户：按业务用户 ID 为每位用户积累画像，在 LangChain、LangGraph 等应用中召回" /></picture></a>
+</p>
+<p align="center">
+  <a href="https://powercontext.oceanbase.io/zh/blog/power-system-agent-memory/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scenarios/card-domain-zh-dark.svg" /><img src="docs/assets/scenarios/card-domain-zh-light.svg" width="49%" alt="行业 Agent，越诊断越有经验：诊断 Agent 从相似故障的经验中学习，任务中断后从上一步继续" /></picture></a>
+  <a href="https://powercontext.oceanbase.io/zh/docs/develop/plugins/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/scenarios/card-plugins-zh-dark.svg" /><img src="docs/assets/scenarios/card-plugins-zh-light.svg" width="49%" alt="工单和事故，变成能检索的知识：插件把工单接入为 Source，并生成自定义格式的工单摘要" /></picture></a>
+</p>
+
+[任务交接](https://powercontext.oceanbase.io/zh/docs/workflows/memory-and-handoff/) · [Scope 与共享](https://powercontext.oceanbase.io/zh/docs/workflows/scopes-and-access/) · [OpenClaw](https://powercontext.oceanbase.io/zh/docs/integrations/openclaw/) · [Hermes](https://powercontext.oceanbase.io/zh/docs/integrations/hermes/) · [经验与技能](https://powercontext.oceanbase.io/zh/docs/workflows/experience-and-skill-lifecycle/) · [知识库插件](https://github.com/oceanbase/powercontext/blob/master/docs/zh/docs/workflows/knowledge-base.md) · [用户画像](https://powercontext.oceanbase.io/zh/docs/workflows/use-profiles/) · [电力诊断 Agent 实践](https://powercontext.oceanbase.io/zh/blog/power-system-agent-memory/) · [Source 与 Artifact 插件](https://powercontext.oceanbase.io/zh/docs/develop/plugins/)
+
+## 架构
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-architecture-zh-dark.svg" />
+  <img src="docs/assets/readme-architecture-zh-light.svg" width="100%" alt="PowerContext 架构：Agent 和应用通过 Hooks、MCP、SDK 或可选的网关接入 PowerContext Server；Server 按 Scope 隔离，把 Source 经后台处理生成记忆、主题记忆、画像、经验、技能和交接等 Artifact，再召回组装成下一轮的上下文；Source 插件和 Artifact 插件可以扩展数据来源和制品类型；后台处理调用生成和向量模型，数据存储在 SQLite、OceanBase 或 seekDB。" />
+</picture>
+
+Agent 通过 Hooks、MCP 或 SDK 接入 Server；也可以让模型请求经过网关，由网关注入上下文、提供工作指导。Server 按 Scope 保存来源证据（Source），后台把证据整理成记忆、主题记忆、画像、经验和技能等制品（Artifact），需要时再召回、组装成下一轮使用的上下文。Source 插件和 Artifact 插件可以接入新的数据来源、定义新的制品类型。[架构与职责边界 →](https://powercontext.oceanbase.io/zh/docs/workflows/architecture/)
+
+## 快速开始
+
+### 让 Agent 帮你安装
+
+把下面这段话发给你的 Coding Agent，例如 Codex、OpenCode 或 Claude Code。它会先检测环境、问你几个问题，再完成安装和验收：个人使用时，Codex 和 OpenCode 默认通过网关接入；团队管理员也可以用它完成部署。
+
+```text
+按照 https://powercontext.oceanbase.io/zh/llms.mdx/docs/get-started/agent-install/content.md 在这台机器上安装 PowerContext。需要我决定的事先问我，不要猜；不要读取或显示我的任何密钥。
+```
+
+<details>
+<summary><b>自己动手安装</b></summary>
+
+需要 Python 3.11+、Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)；接入 Agent 时还需安装对应的 CLI。以下命令安装 **PowerContext 1.6.2**，适用于 macOS 和 Linux；Windows 为实验性支持。需要自动准备 Python 和 uv 时，可使用[安装脚本](https://powercontext.oceanbase.io/zh/docs/get-started/install-and-run/#使用推荐安装脚本)。
+
+首次体验可在向导中选择**基础记忆**，显式保存与召回不需要为 Server 配置模型 API；自动提取需要选择**完整记忆能力**并配置生成模型和 Embedding 凭据。存储可先选 SQLite。
 
 ```bash
-uv tool install --force "powercontext[cli,server]==1.0.0"
-mkdir -p powercontext-config
-cd powercontext-config
+uv tool install --force "powercontext[cli,server]==1.6.2"
+mkdir -p powercontext-config && cd powercontext-config
 powercontext config init --language zh --output .env
+powercontext config validate --env-file .env
+powercontext service install --env-file .env
+powercontext service status
 ```
 
-Python 依赖下载缓慢或失败时，可按[镜像重试步骤](https://powercontext.oceanbase.io/zh/docs/get-started/install-and-run/#使用镜像重试依赖下载)重新安装。
+关闭终端后，服务仍会继续运行。Linux 需要可用的 `systemd --user` 管理器。向导生成的 `.env` 和 `.env.next-steps.md` 可能包含凭据，请勿提交到 Git。
 
-向导会依次询问存储、使用场景、记忆能力、Dashboard、模型 API 和 Agent 连接。
-要体验自动 Memory 提取和 Topic Memory，请选择**完整记忆能力**并准备独立的 Generation、Embedding API 凭据；
-Agent 官方订阅不会自动给 PowerContext Server 提供这些凭据。选择**基础记忆**则可显式保存与召回，无需额外模型 API。
-
-向导生成一个 `.env` 环境文件和 `.env.next-steps.md`。
-选择 seekdb 且缺少依赖时，会在确认后后台增量安装。按照最后打印的连接信息，在当前终端启动 Server：
-
-```bash
-powercontext server run --env-file .env
-```
-
-保持 Server 运行，在另一个终端回到 `powercontext-config` 目录，仅加载客户端配置并检查服务：
+加载生成的配置，检查服务状态：
 
 ```bash
 set -a
@@ -61,82 +158,106 @@ powercontext ready
 powercontext capabilities
 ```
 
-接着按 `.env.next-steps.md` 创建并绑定 Scope、安装相同版本的插件，再打开新 Agent 会话。
-[完整安装流程](https://powercontext.oceanbase.io/zh/docs/get-started/quickstart/)包含 Codex、Claude Code、Dashboard 登录、
-SSH 隧道、HTTPS 前提及逐项验收。例如，匹配本版本的 Codex 安装命令是：
+按 **`.env.next-steps.md`** 创建并绑定 Scope，使用创建请求返回的真实 `scope_id`。Agent 和 Dashboard 要连接同一个 Server 和 Scope；切换工作目录不会自动隔离项目。修改 `.env` 后，重新加载环境文件，并执行 `powercontext service install --env-file .env` 使配置生效。
+
+接入 Codex 时，安装对应版本的集成：
 
 ```bash
-powercontext setup codex --ref powercontext-v1.0.0
+powercontext setup codex --env-file .env --ref powercontext-v1.6.2
 powercontext doctor codex
 ```
 
-`doctor` 通过只代表集成安装就绪。自动记忆验收需要确认：真实输入进入 Source、产生 Topic、相关输入推动主题演进，
-并能在使用同一 Scope 的新会话中召回。
+在新 Codex 会话发送第一条消息前，打开 **`/hooks`** 检查并按提示信任 PowerContext Hook。即使 MCP 已连通，自动采集输入和召回上下文仍需要启用 `UserPromptSubmit` Hook。[首次会话检查与恢复 →](https://powercontext.oceanbase.io/zh/docs/integrations/codex/#首次会话-hook-信任)
 
-Codex 标为 `official`，其他宿主及 Python Agent 框架标为 `community`，Bub 标为 `evaluation`，仅用于评测。
-这些标签表示 PowerContext 集成的维护归属和用途，具体功能及可用状态见
-[能力矩阵](https://powercontext.oceanbase.io/zh/docs/integrations/capabilities/)。
+按所选模式检查是否生效：
 
-<table>
-<tr>
-<td align="center" width="120"><a href="docs/zh/docs/integrations/codex.md"><img src="assets/codex.png" alt="Codex" width="48" height="48" /><br /><sub><b>Codex</b></sub></a></td>
-<td align="center" width="120"><a href="docs/zh/docs/integrations/claude-code.md"><img src="assets/claude-code.png" alt="Claude Code" width="48" height="48" /><br /><sub><b>Claude Code</b></sub></a></td>
-<td align="center" width="120"><a href="docs/zh/docs/integrations/dsh.md"><img src="assets/deepseek.png" alt="DeepSeek Harness" width="48" height="48" /><br /><sub><b>DeepSeek Harness</b></sub></a></td>
-<td align="center" width="120"><a href="integrations/hermes/README.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/hermes-dark.png"><img src="assets/hermes.png" alt="Hermes Agent" width="48" height="48" /></picture><br /><sub><b>Hermes Agent</b></sub></a></td>
-<td align="center" width="120"><a href="docs/zh/docs/integrations/pi.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/pi-dark.png"><img src="assets/pi.png" alt="Pi Coding Agent" width="48" height="48" /></picture><br /><sub><b>Pi Coding Agent</b></sub></a></td>
-<td align="center" width="120"><a href="docs/zh/docs/integrations/openclaw.md"><img src="assets/openclaw.png" alt="OpenClaw" width="48" height="48" /><br /><sub><b>OpenClaw</b></sub></a></td>
-</tr>
-<tr>
-<td align="center" width="120"><a href="docs/zh/docs/integrations/opencode.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/opencode-dark.png"><img src="assets/opencode.png" alt="OpenCode" width="48" height="48" /></picture><br /><sub><b>OpenCode</b></sub></a></td>
-<td align="center" width="120"><a href="integrations/workbuddy/README.md"><img src="https://thesvg.org/icons/workbuddy/default.svg?size=120" alt="WorkBuddy" width="48" height="48" /><br /><sub><b>WorkBuddy</b></sub></a></td>
-<td align="center" width="120"><a href="integrations/bub/README.md"><img src="https://github.com/bubbuild.png?size=120" alt="Bub" width="48" height="48" /><br /><sub><b>Bub</b></sub></a></td>
-<td align="center" width="120"><a href="docs/zh/docs/integrations/pydantic-ai.md"><img src="https://thesvg.org/icons/pydantic/default.svg?size=120" alt="Pydantic AI" width="48" height="48" /><br /><sub><b>Pydantic AI</b></sub></a></td>
-<td align="center" width="120"><a href="docs/zh/docs/integrations/langchain.md"><img src="assets/langchain.png" alt="LangChain" width="48" height="48" /><br /><sub><b>LangChain</b></sub></a></td>
-<td align="center" width="120"><a href="docs/zh/docs/integrations/langgraph.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/langgraph-dark.png"><img src="assets/langgraph.png" alt="LangGraph" width="48" height="48" /></picture><br /><sub><b>LangGraph</b></sub></a></td>
-</tr>
+- **基础记忆：** 明确要求 Agent 保存一条项目决定，再用同一 Scope 开启新会话，要求它带来源找回。
+- **完整记忆能力：** 确认输入已进入 Source，等待配置的后台处理生成 Topic Memory，再检查相关更新是否被记录，并能在新会话中找回。
+
+`doctor codex` 只检查安装与连接。采集到 Source 不等于已生成记忆，自动处理还需要调度和模型运行。基础记忆模式下，Agent 仍使用自己的模型。[完整安装流程 →](https://powercontext.oceanbase.io/zh/docs/get-started/quickstart/)
+
+<sub>以上命令用于启动服务。要复现测试中的网关、代码检索和工作指导配置，请查看详细报告。</sub>
+
+</details>
+
+### 复用已有订阅
+
+已经订阅了 Codex、Claude Code、GitHub Copilot、Grok、Gemini、Qwen Code 或 Kimi Code？记忆、经验和画像的生成可以直接用它，不必另配生成模型 API：
+
+- **后台生成：** Server 用订阅生成记忆、经验和画像。此时不能开启推理保护；主题记忆和 Dream 暂不支持，向量模型仍需单独配置。
+- **经过网关的 Agent 请求：** Agent 带着订阅把模型请求发往网关，由网关注入上下文、记录对话。用 Codex 订阅时，记忆抽取还能复用 Agent 会话的前缀缓存，用量计入同一个订阅额度。各订阅支持的范围不同。
+
+[用订阅配置后台生成 →](https://powercontext.oceanbase.io/zh/development/pydantic-ai-inference/#复用已有订阅凭据) · [网关 OAuth 订阅 →](https://github.com/oceanbase/powercontext/blob/master/gateway/SUBSCRIPTIONS.md)
+
+## 生态
+
+<!-- Add integrations using an original logo asset, a product name, and a documentation link. -->
+<table width="100%">
+  <tr>
+    <td align="center" width="20%"><a href="https://powercontext.oceanbase.io/zh/docs/integrations/codex/"><img src="docs/assets/codex.png" height="48" alt="Codex" /><br />Codex</a></td>
+    <td align="center" width="20%"><a href="https://powercontext.oceanbase.io/zh/docs/integrations/claude-code/"><img src="docs/assets/claude-code.png" height="48" alt="Claude Code" /><br />Claude Code</a></td>
+    <td align="center" width="20%"><a href="https://github.com/oceanbase/powercontext/tree/master/integrations/minimax#readme"><img src="docs/assets/minimax-code.png" height="48" alt="MiniMax Code" /><br />MiniMax Code</a></td>
+    <td align="center" width="20%"><a href="https://powercontext.oceanbase.io/zh/docs/integrations/dsh/"><img src="docs/assets/deepseek.png" height="48" alt="DeepSeek Harness" /><br />DeepSeek Harness</a></td>
+    <td align="center" width="20%"><a href="https://powercontext.oceanbase.io/zh/docs/integrations/zcode/"><img src="docs/assets/zcode.png" height="48" alt="ZCode" /><br />ZCode</a></td>
+  </tr>
+  <tr>
+    <td align="center" width="20%"><a href="https://powercontext.oceanbase.io/zh/docs/integrations/kimi-code/"><img src="docs/assets/kimi.png" height="48" alt="Kimi Code" /><br />Kimi Code</a></td>
+    <td align="center" width="20%"><a href="https://github.com/oceanbase/powercontext/tree/master/integrations/hermes#readme"><img src="docs/assets/hermes.png" height="48" alt="Hermes Agent" /><br />Hermes Agent</a></td>
+    <td align="center" width="20%"><a href="https://powercontext.oceanbase.io/zh/docs/integrations/pi/"><img src="docs/assets/pi.png" height="48" alt="Pi Coding Agent" /><br />Pi Coding Agent</a></td>
+    <td align="center" width="20%"><a href="https://powercontext.oceanbase.io/zh/docs/integrations/openclaw/"><img src="docs/assets/openclaw.png" height="48" alt="OpenClaw" /><br />OpenClaw</a></td>
+    <td align="center" width="20%"><a href="https://powercontext.oceanbase.io/zh/docs/integrations/opencode/"><img src="docs/assets/opencode.png" height="48" alt="OpenCode" /><br />OpenCode</a></td>
+  </tr>
+  <tr>
+    <td align="center" width="20%"><a href="https://github.com/oceanbase/powercontext/tree/master/integrations/workbuddy#readme"><img src="docs/assets/workbuddy.svg" height="48" alt="WorkBuddy" /><br />WorkBuddy</a></td>
+    <td align="center" width="20%"><a href="https://github.com/oceanbase/powercontext/tree/master/integrations/bub#readme"><img src="docs/assets/bub.png" height="48" alt="Bub" /><br />Bub</a></td>
+    <td align="center" width="20%"><a href="https://powercontext.oceanbase.io/zh/docs/integrations/pydantic-ai/"><img src="docs/assets/pydantic.png" height="48" alt="Pydantic AI" /><br />Pydantic AI</a></td>
+    <td align="center" width="20%"><a href="https://powercontext.oceanbase.io/zh/docs/integrations/langchain/"><img src="docs/assets/langchain.png" height="48" alt="LangChain" /><br />LangChain</a></td>
+    <td align="center" width="20%"><a href="https://powercontext.oceanbase.io/zh/docs/integrations/langgraph/"><img src="docs/assets/langgraph.png" height="48" alt="LangGraph" /><br />LangGraph</a></td>
+  </tr>
 </table>
 
-应用还可以通过异步 Python Client、HTTP API、MCP 或进程内 Core SDK 使用 PowerContext。请参考[接口说明](https://powercontext.oceanbase.io/zh/docs/develop/interfaces/)选择入口。
+Codex 为官方维护；其余 Agent 和 Python 框架集成为社区维护；Bub 仅用于评测。各项支持范围见能力对照。
 
-想用 Python 逐步体验？从 [22 篇 Jupyter 教程与完整团队工作流](examples/jupyter/README.md)开始，亲手运行 Memory、上下文、交接、Experience、Skill 和真实 Agent。前七篇不需要模型或 API Key。
+[其他集成与能力对照 →](https://powercontext.oceanbase.io/zh/docs/integrations/capabilities/)
 
-## 使用 PowerContext 后有什么变化
+**应用与团队** — [Python / HTTP / MCP](https://powercontext.oceanbase.io/zh/docs/develop/interfaces/) · [记忆与任务交接](https://powercontext.oceanbase.io/zh/docs/workflows/memory-and-handoff/) · [部署与访问控制](https://powercontext.oceanbase.io/zh/docs/workflows/scopes-and-access/)
 
-![PowerContext 在 LoCoMo 和 SWE-bench Pro 上的紧凑对比图](docs/assets/readme-benchmark-summary.svg)
+## 维护者 Agent
 
-这些对比的评测方法、完整结果和适用边界请见[官网评测页](https://powercontext.oceanbase.io/zh/benchmarks/)。
+`pc-mate` 是面向飞书会话和 GitHub Issue 的常驻维护者 Agent。supervisor
+负责接收并去重消息、等待一轮对话安静下来、执行项目自己的四类意图判断
+（`question`、`bug_report`、`feature_request`、`other`），再把获准的工作交给
+运行在独立 Git worktree 里的 agent。证据与经验都通过 PowerContext 读写，
+所有 GitHub 写入仍需维护者确认。
 
-## 参与构建 PowerContext
+[pc-mate：架构、配置与测试手册 →](pc-mate/README.md)
 
-```bash
-make install
-make check
-make test
-```
+## 最新动态
 
-完整开发流程请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- **2026-12-07 · [v1.6.2](https://powercontext.oceanbase.io/zh/changelog/v1.6.2/)** — 引入独立部署的维护者 Agent PC-Mate，将 GitHub 与飞书讨论衔接到仓库工作，并在显式启用后提交 PR。改进 Gateway 召回、Desktop 使用体验和记忆处理可靠性；Server Docker 镜像与 Agent 安装指引默认使用嵌入式 seekDB。
+- **2026-12-01 · [v1.6.1](https://powercontext.oceanbase.io/zh/changelog/v1.6.1/)** — 改进 Atomic Memory 处理，完善 Gateway 对话与集成可靠性，并提供更清晰的处理状态。
+- **2026-11-23 · [v1.6.0](https://powercontext.oceanbase.io/zh/changelog/v1.6.0/)** — 知识库首次发布：导入 Markdown 和图片，混合检索并在 Dashboard 中管理版本化分块。Gateway 推出正式版并提供预编译二进制，记忆提取可复用 Agent 对话的提示词缓存。
+- **2026-11-16 · [v1.5.2](https://powercontext.oceanbase.io/zh/changelog/v1.5.2/)** — 批量写入和查询优化：维护者实测写入吞吐提升约 190%、查询吞吐提升约 171%（对比 v1.5.1）；Dashboard 原生展示处理进度、失败诊断和 Token 用量。
+- **2026-11-09 · [v1.5.1](https://powercontext.oceanbase.io/zh/changelog/v1.5.1/)** — 记忆可追溯到来源中的精确位置；新增可选的监控栈，覆盖指标、日志和链路追踪。
+- **2026-11-03 · [v1.5.0](https://powercontext.oceanbase.io/zh/changelog/v1.5.0/)** — Source 与 Artifact 插件，可扩展数据接入和自定义制品；用可逆编码减少模型输入中的重复证据。
 
-## 进一步了解
+[全部版本 →](https://github.com/oceanbase/powercontext/releases)
 
-- [开始使用](https://powercontext.oceanbase.io/zh/docs/get-started/quickstart/)
-- [接入 Agent](https://powercontext.oceanbase.io/zh/docs/integrations/)
-- [管理上下文](https://powercontext.oceanbase.io/zh/docs/workflows/)
-- [部署与运维](https://powercontext.oceanbase.io/zh/docs/operate/)
-- [开发与 API](https://powercontext.oceanbase.io/zh/docs/develop/)
+## 了解更多
 
-PowerContext 是 [PowerMem](https://www.powermem.ai/) 的后续项目。
+- [核心概念](https://powercontext.oceanbase.io/zh/docs/get-started/core-concepts/) · [架构与职责边界](https://powercontext.oceanbase.io/zh/docs/workflows/architecture/) · [插件开发](https://powercontext.oceanbase.io/zh/docs/develop/plugins/)
+- [Python / HTTP / MCP 接口](https://powercontext.oceanbase.io/zh/docs/develop/interfaces/) · [部署 Server](https://powercontext.oceanbase.io/zh/docs/operate/deploy-server/) · [为每个 Gateway 请求选择 Scope](docs/zh/docs/operate/deploy-server.md#gateway-请求-scope)
+- [Token 评测报告](docs/benchmarks/token-savings/README_CN.md) · [博客](https://powercontext.oceanbase.io/zh/blog/)
 
-## 贡献者
+## 社区
 
-感谢每一位为 PowerContext 作出贡献的伙伴。❤️
+欢迎加入 PowerContext 飞书交流群，分享使用经验、交流问题，一起探索 AI Agent 的上下文管理。
+使用飞书扫描下方二维码即可加入。
 
-<a href="https://github.com/oceanbase/powercontext/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=oceanbase/powercontext&amp;max=100&amp;columns=12" alt="PowerContext 贡献者" />
-</a>
+<p align="center">
+  <img src="docs/assets/powercontext-group-qr.png" alt="PowerContext 飞书交流群二维码" width="280" />
+</p>
 
-[查看全部贡献者](https://github.com/oceanbase/powercontext/graphs/contributors) ·
-[参与贡献](CONTRIBUTING.md)
+[Discord](https://discord.com/invite/74cF8vbNEs) · [报告问题](https://github.com/oceanbase/powercontext/issues) · [参与贡献](https://github.com/oceanbase/powercontext/blob/master/CONTRIBUTING.md)
 
-## 许可证
-
-PowerContext 基于 [Apache License 2.0](LICENSE) 发布。
+PowerContext 是 [PowerMem](https://www.powermem.ai/) 的后续项目，采用 [Apache 2.0](LICENSE) 发布。

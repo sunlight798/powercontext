@@ -1,3 +1,8 @@
+---
+title: RFC 1467：统一 Artifact 标签
+description: 标签的设计提案，在 Scope 内按逻辑身份管理标签，提供精确过滤与条件更新，不改变 Artifact 正文版本。
+---
+
 - Proposal Name: `unified_artifact_tags`
 - Start Date: 2026-09-05
 - RFC PR: [oceanbase/powercontext#1467](https://github.com/oceanbase/powercontext/pull/1467)
@@ -224,7 +229,7 @@ canonical persistence form 使用 `target_id`：
 - 没有前导或尾随空白；
 - 不包含 Unicode control、surrogate 或 unassigned code point；
 - normalized key 不超过 128 个 Unicode code point；
-- 完整提交集合最多包含 32 个标签。
+- 完整提交集合最多包含部署生效的 Artifact 标签上限（默认 32，上限 256）。
 
 PowerContext 将提交值保留为用于展示的 `tag`，先应用 Unicode NFC，再应用 Unicode default case folding，生成
 `tag_key`。它不会折叠内部空白、拆分标点、解析 `/`、翻译、词干化或推断层级。`tag` 与 `tag_key` 都在规范化后校验。

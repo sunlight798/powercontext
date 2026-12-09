@@ -53,6 +53,13 @@ from powercontext.builtin.persistence.processing_intents import ArtifactProcessi
 from powercontext.builtin.persistence.profile import ProfilePolicyRepository
 from powercontext.builtin.persistence.sources import SourceRepository
 from powercontext.builtin.persistence.tables import PROFILE_POLICIES_TABLE
+from powercontext.builtin.processing_diagnostics import (
+    ProcessingDiagnostics,
+    ProcessingFailureReason,
+    ProcessingStage,
+    attach_diagnostics,
+    observe_processing_failure,
+)
 from powercontext.builtin.records import BaseValueConflictError, BaseValueNotFoundError
 from powercontext.builtin.scope.errors import ScopeNotFoundError
 from powercontext.builtin.scope.repository import ScopeRepository
@@ -84,6 +91,57 @@ def _profile_prompt_refs():
 
     selection = current_prompt("profile.generate")
     return () if selection is None or selection.artifact is None else (selection.artifact,)
+
+
+async def _generate_within_budget(
+    generator: ProfileGenerator, window: tuple[Any, ...], previous_content: str | None
+) -> tuple[tuple[Any, ...], int, str | None]:
+    """Generate from as much of the window as the configured budget admits.
+
+    A rejected request halves the window and retries, so the run keeps the Profile it
+    already has and leaves the remaining Sources unconsumed. A single Source that
+    does not fit on its own is still rejected instead of being silently skipped.
+    """
+
+    timeout = getattr(generator, "timeout_seconds", None)
+    deadline = asyncio.timeout(timeout)
+    try:
+        async with deadline:
+            return await _generate_profile_prefix(generator, window, previous_content)
+    except TimeoutError as error:
+        if not deadline.expired():
+            raise
+        from powercontext.builtin.inference import InferenceTimeoutError
+
+        raise InferenceTimeoutError("profile.generate", timeout or 0) from error
+
+
+async def _generate_profile_prefix(generator, window, previous_content):
+    from powercontext.builtin.inference import InferenceBudgetExceededError
+
+    candidates = window
+    while True:
+        eligible = tuple(item for item in candidates if is_generation_eligible(item.value))
+        if not eligible:
+            return (), candidates[-1].journal_position, None
+        try:
+            markdown = await generator.generate(
+                ProfileGenerationInput(
+                    previous_content=previous_content,
+                    sources=tuple(item.value.model_dump_json() for item in eligible),
+                )
+            )
+        except InferenceBudgetExceededError as error:
+            if (
+                len(candidates) <= 1
+                or error.requests_sent
+                or error.decision.phase not in {"selection", "initial_dispatch"}
+                or error.decision.dimension not in {"input_tokens", "context_tokens"}
+            ):
+                raise
+            candidates = candidates[: max(1, len(candidates) // 2)]
+            continue
+        return eligible, candidates[-1].journal_position, markdown
 
 
 class RelationalProfileService:
@@ -133,6 +191,9 @@ class RelationalProfileService:
             async with self.database.transaction() as connection:
                 if await ScopeRepository().get(connection, scope_id) is None:
                     raise ScopeNotFoundError(scope_id)
+                intents = ArtifactProcessingIntentRepository()
+                await intents.ensure(connection, scope_id, PROFILE_SOURCE_WINDOW_BINDING)
+                await intents.load(connection, scope_id, PROFILE_SOURCE_WINDOW_BINDING, for_update=True)
                 current = await self.policies.get(connection, scope_id, for_update=True)
                 if current is None:
                     if expected_version != 0:
@@ -251,126 +312,135 @@ class RelationalProfileService:
                 from powercontext.builtin.review.generation import GenerationCapabilityUnavailableError
 
                 raise GenerationCapabilityUnavailableError("profile")
-            markdown = await self.generator.generate(
-                ProfileGenerationInput(
-                    previous_content=None if current is None else current.content.content,
-                    sources=tuple(item.value.model_dump_json() for item in evidence),
-                )
-            )
+            previous_content = None if current is None else current.content.content
+            evidence, through, markdown = await _generate_within_budget(self.generator, window, previous_content)
             if markdown is not None:
                 try:
                     markdown = normalize_profile_markdown(markdown)
                 except ValueError as error:
                     from powercontext.builtin.inference import InvalidInferenceOutputError
 
-                    raise InvalidInferenceOutputError("profile-generate", "invalid Markdown") from error
+                    raise attach_diagnostics(
+                        InvalidInferenceOutputError("profile-generate", "invalid Markdown"),
+                        ProcessingDiagnostics(
+                            stage=ProcessingStage.BUSINESS_VALIDATION,
+                            reason=ProcessingFailureReason.INVALID_OUTPUT,
+                            input_item_count=len(evidence),
+                            failure_location="profile-generate-markdown",
+                            cause_exception_type=type(error).__name__,
+                        ),
+                    ) from error
                 if current is not None and current.content.content == markdown:
                     markdown = None
-        try:
-            async with self.database.transaction() as connection:
-                if processing is not None:
-                    await processing.guard(connection)
-                locked = await self.policies.get(connection, scope_id, for_update=True)
-                actual_cursor = await self.cursors.load(
-                    connection, scope_id, PROFILE_SOURCE_WINDOW_BINDING, for_update=True
-                )
-                actual = await self.latest(connection, scope_id)
-                if (
-                    locked != policy
-                    or actual_cursor != cursor
-                    or (None if actual is None else actual.as_ref()) != (None if current is None else current.as_ref())
-                ):
-                    raise BaseValueConflictError("profile_processing", (scope_id,))  # noqa: TRY301
-                if authorize_commit is not None:
-                    await authorize_commit(connection, current)
-                # CAS also serializes SQLite, whose SELECT FOR UPDATE is a no-op.
-                updated = await self.policies.update(connection, policy)
-                refs = tuple(item.ref for item in evidence)
-                parents = () if current is None else (current.as_ref(),)
-                artifacts = (*parents, *prompt_refs)
-                source_window = SourceWindow(after=after, through=through)
-                candidate_id = None
-                candidate = None
-                artifact = None
-                if markdown is not None and policy.activation_mode == "review_required":
-                    candidate_id = self.id_factory("candidate")
-                    candidate = await self.candidates.create(
-                        connection,
-                        scope_id,
-                        candidate_id,
-                        "profile",
-                        ProfileCandidateProposal(
-                            content=markdown,
-                            source_window=source_window,
-                            generator_id=PROFILE_SOURCE_WINDOW_BINDING,
-                            generator_version="1",
-                            created_at=datetime.now(UTC),
-                        ),
-                        sources=refs,
-                        artifacts=artifacts,
-                        target=None if current is None else current.as_ref(),
-                        reason="New source evidence",
+        async with observe_processing_failure(
+            "profile", "profile.commit_generated", scope_id, storage_location="profile-generation-storage"
+        ):
+            try:
+                async with self.database.transaction() as connection:
+                    if processing is not None:
+                        await processing.guard(connection)
+                    locked = await self.policies.get(connection, scope_id, for_update=True)
+                    actual_cursor = await self.cursors.load(
+                        connection, scope_id, PROFILE_SOURCE_WINDOW_BINDING, for_update=True
                     )
-                    await self.policies.update(connection, updated, pending_candidate_id=candidate_id)
-                else:
-                    if markdown is not None:
-                        draft = ProfileDraft(
-                            content=ProfileContent(
+                    actual = await self.latest(connection, scope_id)
+                    if (
+                        locked != policy
+                        or actual_cursor != cursor
+                        or (None if actual is None else actual.as_ref())
+                        != (None if current is None else current.as_ref())
+                    ):
+                        raise BaseValueConflictError("profile_processing", (scope_id,))  # noqa: TRY301
+                    if authorize_commit is not None:
+                        await authorize_commit(connection, current)
+                    # CAS also serializes SQLite, whose SELECT FOR UPDATE is a no-op.
+                    updated = await self.policies.update(connection, policy)
+                    refs = tuple(item.ref for item in evidence)
+                    parents = () if current is None else (current.as_ref(),)
+                    artifacts = (*parents, *prompt_refs)
+                    source_window = SourceWindow(after=after, through=through)
+                    candidate_id = None
+                    candidate = None
+                    artifact = None
+                    if markdown is not None and policy.activation_mode == "review_required":
+                        candidate_id = self.id_factory("candidate")
+                        candidate = await self.candidates.create(
+                            connection,
+                            scope_id,
+                            candidate_id,
+                            "profile",
+                            ProfileCandidateProposal(
                                 content=markdown,
-                                generation=ProfileGeneration(
-                                    mode="automatic",
-                                    created_at=datetime.now(UTC),
-                                    generator_id=PROFILE_SOURCE_WINDOW_BINDING,
-                                    generator_version="1",
-                                    source_window=source_window,
-                                ),
+                                source_window=source_window,
+                                generator_id=PROFILE_SOURCE_WINDOW_BINDING,
+                                generator_version="1",
+                                created_at=datetime.now(UTC),
                             ),
                             sources=refs,
                             artifacts=artifacts,
+                            target=None if current is None else current.as_ref(),
+                            reason="New source evidence",
                         )
-                        artifact = (
-                            await self.artifacts.create(connection, scope_id, PROFILE_ARTIFACT_ID, draft)
-                            if current is None
-                            else await self.artifacts.revise(connection, scope_id, current, draft)
+                        await self.policies.update(connection, updated, pending_candidate_id=candidate_id)
+                    else:
+                        if markdown is not None:
+                            draft = ProfileDraft(
+                                content=ProfileContent(
+                                    content=markdown,
+                                    generation=ProfileGeneration(
+                                        mode="automatic",
+                                        created_at=datetime.now(UTC),
+                                        generator_id=PROFILE_SOURCE_WINDOW_BINDING,
+                                        generator_version="1",
+                                        source_window=source_window,
+                                    ),
+                                ),
+                                sources=refs,
+                                artifacts=artifacts,
+                            )
+                            artifact = (
+                                await self.artifacts.create(connection, scope_id, PROFILE_ARTIFACT_ID, draft)
+                                if current is None
+                                else await self.artifacts.revise(connection, scope_id, current, draft)
+                            )
+                        await self.cursors.save(
+                            connection,
+                            scope_id,
+                            PROFILE_SOURCE_WINDOW_BINDING,
+                            SourceCursor(sequence=through),
+                            expected_generation=None if cursor is None else cursor.generation,
                         )
-                    await self.cursors.save(
-                        connection,
-                        scope_id,
-                        PROFILE_SOURCE_WINDOW_BINDING,
-                        SourceCursor(sequence=through),
-                        expected_generation=None if cursor is None else cursor.generation,
+                    if on_commit is not None:
+                        await on_commit(connection, artifact, candidate)
+                    if processing is not None:
+                        await processing.complete(connection, remaining_work=candidate_id is not None or through < high)
+                    return ProfileFlushResult(
+                        status="review_pending" if candidate_id else ("updated" if artifact else "noop"),
+                        previous_cursor=after,
+                        current_cursor=after if candidate_id else through,
+                        high_watermark=high,
+                        processed_source_count=len(evidence),
+                        candidate_id=candidate_id,
+                        artifact=None if artifact is None else artifact.as_ref(),
                     )
-                if on_commit is not None:
-                    await on_commit(connection, artifact, candidate)
-                if processing is not None:
-                    await processing.complete(connection, remaining_work=candidate_id is not None or through < high)
+            except (
+                BaseValueConflictError,
+                GenerationConflictError,
+                RevisionConflictError,
+                IntegrityError,
+                OperationalError,
+            ) as error:
+                if isinstance(error, OperationalError) and not is_transaction_contention(error):
+                    raise
+                async with self.database.transaction() as connection:
+                    refreshed = await self.cursors.load(connection, scope_id, PROFILE_SOURCE_WINDOW_BINDING)
                 return ProfileFlushResult(
-                    status="review_pending" if candidate_id else ("updated" if artifact else "noop"),
+                    status="conflict",
                     previous_cursor=after,
-                    current_cursor=after if candidate_id else through,
+                    current_cursor=0 if refreshed is None else refreshed.cursor.sequence,
                     high_watermark=high,
                     processed_source_count=len(evidence),
-                    candidate_id=candidate_id,
-                    artifact=None if artifact is None else artifact.as_ref(),
                 )
-        except (
-            BaseValueConflictError,
-            GenerationConflictError,
-            RevisionConflictError,
-            IntegrityError,
-            OperationalError,
-        ) as error:
-            if isinstance(error, OperationalError) and not is_transaction_contention(error):
-                raise
-            async with self.database.transaction() as connection:
-                refreshed = await self.cursors.load(connection, scope_id, PROFILE_SOURCE_WINDOW_BINDING)
-            return ProfileFlushResult(
-                status="conflict",
-                previous_cursor=after,
-                current_cursor=0 if refreshed is None else refreshed.cursor.sequence,
-                high_watermark=high,
-                processed_source_count=len(evidence),
-            )
 
     async def scan(self, *, max_concurrency: int = 4) -> None:
         # Page policies; each scope gets a fixed high watermark and bounded work.

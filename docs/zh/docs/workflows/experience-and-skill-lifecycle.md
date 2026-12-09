@@ -1,12 +1,13 @@
 ---
 title: Experience 与 Skill 生命周期
-description: 了解证据如何变成经过审核的 Experience 和 managed Skill Artifact，以及它们何时可用。
+description: 了解证据如何变成经过审核的 Experience 和托管 Skill 制品，以及它们何时可用。
 ---
 
 # Experience 与 Skill 生命周期
 
-Experience 和 managed Skill 使用同一个审核边界。证据支撑 proposal，人工审核一个精确 Candidate version，批准后
-创建不可变的 Artifact Revision。Generation 不会自行批准结果。
+Experience 和 managed Skill 使用同一个审核边界。证据支撑 proposal，审核者检查一个精确 Candidate version，批准后
+创建不可变的 Artifact Revision。默认生成待审候选。管理员可为指定 Scope 开启普通生成的自动审批，详见[配置](../operate/configuration.md)。审核者可以是有权限的 Agent，
+也可以是提案人自己。需要人工审核时，应[分离提交与审核权限](review-candidates.md#分离-agent-提交与审核)。
 
 ## 先有证据
 
@@ -23,6 +24,9 @@ Experience 或 Skill 操作会创建 `pending` Candidate。Candidate 有当前 h
 Reviewer 只能操作自己检查过的 version。`expected_version` 防止 Candidate 被其他写入者修改后，批准、拒绝或修订仍静默
 作用于旧内容。批准和拒绝都是终态。
 
+授权检查通过后，批准已被拒绝的 Candidate 会直接返回终态错误，不再校验 target、evidence 或请求 embedding。
+对已批准的 Candidate 使用相同 version 重复批准会返回已保存的结果。如果拒绝与准备过程并发发生，提交阶段仍会阻止发布。
+
 Candidate 不是 Artifact Revision：
 
 - `pending` 内容没有 `result_artifact`；
@@ -33,7 +37,7 @@ Candidate 不是 Artifact Revision：
 
 Experience 包含 situation、action、observed outcome 和 reusable lesson。使用模型生成时必须配置 generation inference。
 已经拥有完整类型化内容的人或 integration 可以通过 HTTP 或 Python `propose_experience` operation 提交，不需要模型。
-两条路径都只会创建 pending Candidate。
+手工提案始终进入 Review Inbox。
 
 批准后，当前 Experience head 可以在同一 scope 内参与 `PreparedContext` 召回。是否被选中仍取决于 query 和共享输出预算。
 Pending、rejected Candidate 以及历史 Experience Revision 都不会进入召回。

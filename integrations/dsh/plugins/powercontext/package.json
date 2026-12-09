@@ -1,8 +1,27 @@
 {
   "name": "powercontext-dsh",
-  "version": "0.0.2",
-  "description": "DeepSeek Harness plugin that connects to a PowerContext Server over HTTP for recall, memory, handoff, experience, and skills.",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness plugin that exposes PowerContext through native MCP tools, lifecycle hooks, and an optional sidebar status client.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oceanbase/powercontext.git",
+    "directory": "integrations/dsh/plugins/powercontext"
+  },
+  "homepage": "https://github.com/oceanbase/powercontext/tree/master/integrations/dsh/plugins/powercontext",
+  "bugs": "https://github.com/oceanbase/powercontext/issues",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "cordis",
+    "plugin",
+    "memory",
+    "powercontext"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -16,27 +35,45 @@
       "default": "./lib/invariant.js"
     },
     "./cordis.patch.yml": "./cordis.patch.yml",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./client": {
+      "types": "./lib/client.d.ts",
+      "default": "./lib/client.js"
+    },
+    "./assets/*": "./lib/assets/*"
   },
   "files": [
     "lib/index.js",
     "lib/invariant.js",
     "lib/index.d.ts",
     "lib/invariant.d.ts",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "skills",
+    "lib/client.js",
+    "lib/client.d.ts",
+    "lib/assets"
   ],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-session"
+      ]
     }
   },
   "scripts": {
-    "build": "tsdown && node scripts/normalize-build-output.mjs",
+    "build": "node scripts/clean-build.mjs && tsdown && node scripts/wrap-client.mjs && node scripts/copy-assets.mjs && node scripts/normalize-build-output.mjs",
     "prepare": "node scripts/prepare.mjs",
     "test": "vitest run --exclude=tests/e2e/**",
-    "test:e2e": "vitest run tests/e2e",
+    "test:e2e": "vitest run tests/e2e --no-file-parallelism",
     "test:e2e:runtime": "pnpm --dir tests/runtime test",
     "test:all": "vitest run",
+    "test:package": "pnpm build && node --test tests/pack-release.test.mjs",
     "pack:release": "pnpm build && node scripts/pack-release.mjs"
   },
   "peerDependencies": {
@@ -44,10 +81,9 @@
     "@deepseek-ai/dsh-agent": "*",
     "@deepseek-ai/dsh-commands": "*",
     "@deepseek-ai/dsh-llm": "*",
+    "@deepseek-ai/dsh-mcp-client": "*",
     "@deepseek-ai/dsh-session": "*",
-    "@deepseek-ai/dsh-skill": "*",
     "@deepseek-ai/dsh-system-prompt": "*",
-    "@deepseek-ai/dsh-tools": "*",
     "@deepseek-ai/schemastery": "*"
   },
   "peerDependenciesMeta": {
@@ -63,16 +99,13 @@
     "@deepseek-ai/dsh-llm": {
       "optional": true
     },
+    "@deepseek-ai/dsh-mcp-client": {
+      "optional": true
+    },
     "@deepseek-ai/dsh-session": {
       "optional": true
     },
-    "@deepseek-ai/dsh-skill": {
-      "optional": true
-    },
     "@deepseek-ai/dsh-system-prompt": {
-      "optional": true
-    },
-    "@deepseek-ai/dsh-tools": {
       "optional": true
     },
     "@deepseek-ai/schemastery": {
@@ -82,11 +115,16 @@
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.1",
     "@types/node": "^24.3.0",
+    "@types/react": "^18.3.12",
+    "cross-spawn": "^7.0.6",
     "tsdown": "^0.16.2",
     "typescript": "^5.9.2",
     "vitest": "^3.2.4"
   },
   "engines": {
     "node": ">=20"
+  },
+  "powercontext": {
+    "memoryProtocol": "atomic-artifact-v1"
   }
 }

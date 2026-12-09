@@ -63,7 +63,7 @@ def test_init_creates_a_model_free_deployment_and_explains_capability_limits(tmp
     assert shown.exit_code == 0
 
 
-@pytest.mark.parametrize("installed", ["0.2.0", "1.0.0rc1", "1.0.0rc2", "1.0.0", "0.2.1.dev1+g1234567"])
+@pytest.mark.parametrize("installed", ["0.2.0", "1.0.0rc1", "1.0.0rc2", "1.0.0", "1.1.0", "0.2.1.dev1+g1234567"])
 def test_init_matches_dsh_setup_to_installed_server(installed: str, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(config_cli, "version", lambda _name: installed)
     monkeypatch.setattr(config_cli, "collect_configuration", lambda **_kwargs: _configuration())
@@ -72,7 +72,7 @@ def test_init_matches_dsh_setup_to_installed_server(installed: str, tmp_path: Pa
     )
     assert result.exit_code == 0
     command = next(line.strip() for line in result.output.splitlines() if "powercontext setup dsh" in line)
-    if installed in {"0.2.0", "1.0.0rc1", "1.0.0rc2", "1.0.0"}:
+    if installed in {"0.2.0", "1.0.0rc1", "1.0.0rc2", "1.0.0", "1.1.0"}:
         assert command.endswith(f"--ref powercontext-v{installed}")
     else:
         assert "--source /path/to/matching-powercontext-checkout" in command
@@ -425,6 +425,58 @@ def test_init_force_defaults_to_preserving_existing_inference_configuration(tmp_
     assert not tuple(tmp_path.glob(".env.bak-*"))
 
 
+@pytest.mark.parametrize("stored_port", ["invalid", "0", "65536"])
+def test_init_template_preserves_confirmation_with_invalid_stored_tcp_port(tmp_path: Path, stored_port: str) -> None:
+    environment = tmp_path / ".env"
+    original = config_cli.render_managed_block(_configuration()).replace(
+        "POWERCONTEXT_SERVER_HTTP_PORT=8000", f"POWERCONTEXT_SERVER_HTTP_PORT={stored_port}"
+    )
+    environment.write_text(original, encoding="utf-8")
+
+    result = CliRunner().invoke(
+        config_cli.app,
+        ["init", "--template", "--output", str(environment), "--force"],
+        input="\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Replace them with a model-free configuration? [y/N]" in result.output
+    assert "No changes written." in result.output
+    assert environment.read_text(encoding="utf-8") == original
+    assert list(tmp_path.iterdir()) == [environment]
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("POWERCONTEXT_SERVER_HTTP_UDS", "/run/powercontext/core.sock"),
+        ("POWERCONTEXT_SERVER_HTTP", '{"uds":"/run/powercontext/core.sock"}'),
+        ("POWERCONTEXT_SERVER_HTTP", '{"UDS":"/run/powercontext/core.sock"}'),
+        ("POWERCONTEXT_SERVER_HTTP", '{"UdS":"/run/powercontext/core.sock"}'),
+    ],
+)
+@pytest.mark.parametrize("stored_port", ["18000", "invalid"])
+def test_init_template_force_rejects_uds_before_prompts_or_writes(
+    tmp_path: Path, setting: str, value: str, stored_port: str
+) -> None:
+    environment = tmp_path / ".env"
+    original = f"{setting}={shlex.quote(value)}\nPOWERCONTEXT_SERVER_HTTP_PORT={stored_port}\n"
+    environment.write_text(original, encoding="utf-8")
+
+    result = CliRunner().invoke(
+        config_cli.app,
+        ["init", "--template", "--output", str(environment), "--force"],
+        input="",
+    )
+
+    assert result.exit_code == 2
+    assert "edit UDS configuration directly" in result.output
+    assert "PowerContext configuration" not in result.output
+    assert "/run/powercontext/core.sock" not in result.output
+    assert environment.read_text(encoding="utf-8") == original
+    assert list(tmp_path.iterdir()) == [environment]
+
+
 def test_init_force_replaces_inference_configuration_after_explicit_confirmation(tmp_path: Path) -> None:
     environment = tmp_path / ".env"
     original = config_cli.render_managed_block(_configuration())
@@ -672,3 +724,32 @@ def _configuration(
         schedule_seconds=60,
         credentials=credentials,
     )
+
+
+@pytest.mark.parametrize("template", [False, True])
+@pytest.mark.parametrize("setting", ["POWERCONTEXT_SERVER_HTTP", "POWERCONTEXT_SERVER_HTTP_UDS"])
+def test_init_rejects_process_uds_before_writing(tmp_path, monkeypatch, template, setting):
+    value = '{"uds":"/run/private/core.sock"}' if setting.endswith("HTTP") else "/run/private/core.sock"
+    monkeypatch.setenv(setting, value)
+    output = tmp_path / ".env"
+    result = CliRunner().invoke(
+        config_cli.app, ["init", "--output", str(output), *(["--template"] if template else [])], input=""
+    )
+    assert result.exit_code == 2
+    assert "clear process UDS overrides" in result.output
+    assert "Dashboard:" not in result.output
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("template", [False, True])
+def test_init_does_not_hide_file_uds_behind_process_override(tmp_path, monkeypatch, template):
+    monkeypatch.setenv("POWERCONTEXT_SERVER_HTTP", '{"uds":null}')
+    output = tmp_path / ".env"
+    original = "POWERCONTEXT_SERVER_HTTP_UDS=/run/private/core.sock\n"
+    output.write_text(original)
+    result = CliRunner().invoke(
+        config_cli.app, ["init", "--output", str(output), *(["--template", "--force"] if template else [])], input=""
+    )
+    assert result.exit_code == 2
+    assert "edit UDS configuration directly" in result.output
+    assert output.read_text() == original

@@ -1,9 +1,18 @@
+---
+title: "RFC 0019: Local Source and Memory runtime"
+description: A proposal for a SQLite-backed Runtime that captures scoped Sources and processes them into Memory through explicit or scheduled activation.
+---
+
 - Proposal Name: `local_source_memory_runtime`
 - Start Date: 2026-07-24
 - RFC PR: [oceanbase/powercontext#19](https://github.com/oceanbase/powercontext/pull/19)
 
 > **Note:** PowerContext now uses bundled sqlite-vec for SQLite vector search. Statements about Vec1 in this RFC no
 > longer apply and remain only as a record of the original design.
+>
+> **Note:** Automatic processing runs under the Artifact Processing Supervisor
+> ([RFC 1515](1515_artifact_processing_supervisor.md)). The APScheduler interval job, its SQLite sidecar, and
+> `ScheduledSourceProcessor` described in this RFC no longer exist and remain only as a record of the original design.
 
 # Summary
 

@@ -22,24 +22,25 @@ import json
 import os
 import sys
 from decimal import ROUND_HALF_UP, Decimal
+from http.client import HTTPException
 from pathlib import Path
 from time import monotonic
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 from urllib.error import HTTPError
 from urllib.request import Request
 
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-_SCRIPTS_ROOT = _PLUGIN_ROOT / "scripts"
 sys.path.insert(0, str(_PLUGIN_ROOT))
-sys.path.insert(0, str(_SCRIPTS_ROOT))
 
+from claude_code_host import CLAUDE_CODE  # noqa: E402
 from claude_code_settings import ClaudeCodePluginSettings  # noqa: E402
-from scope_binding_errors import (  # noqa: E402
+from powercontext_lifecycle.scope_binding import resolve_scope_id  # noqa: E402
+from powercontext_lifecycle.scope_binding_errors import (  # noqa: E402
     ScopeBindingRejectedError,
     ScopeBindingStatusError,
     ScopeBindingUnavailableError,
 )
-from workspace_scope import bind_response_deadline, open_bounded, resolve_scope_id  # noqa: E402
+from powercontext_lifecycle.transport import bind_response_deadline, complete_body, open_bounded  # noqa: E402
 
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _USER_AGENT = "powercontext-claude-code-statusline/0.1.0"
@@ -77,8 +78,8 @@ def _scaled(value: float, suffix: str) -> str:
     return f"{rounded:.{digits}f}".removesuffix(".0") + suffix
 
 
-def token_reduction(value: object) -> int | None:
-    """Return a validated signed reduction from one scoped-statistics response."""
+def _validated_totals(value: object) -> dict[str, Any] | None:
+    """Return the validated recall totals of one scoped-statistics response."""
 
     if not isinstance(value, dict):
         return None
@@ -102,7 +103,29 @@ def token_reduction(value: object) -> int | None:
     reduction = totals.get("token_reduction")
     if not isinstance(reduction, int) or isinstance(reduction, bool):
         return None
-    return reduction
+    return cast("dict[str, Any]", totals)
+
+
+def token_reduction(value: object) -> int | None:
+    """Return a validated signed reduction from one scoped-statistics response."""
+
+    totals = _validated_totals(value)
+    return None if totals is None else totals["token_reduction"]
+
+
+def measured_reduction(value: object) -> int | None:
+    """Return the reduction to display, or ``None`` when the window measured nothing.
+
+    A window with no comparable preparations holds no estimate — estimation is
+    disabled, or the period had nothing comparable to measure — so it must read as
+    unavailable rather than as a measured zero. A window with comparable
+    preparations still reports a genuine zero reduction.
+    """
+
+    totals = _validated_totals(value)
+    if totals is None or totals["comparable_preparations"] == 0:
+        return None
+    return totals["token_reduction"]
 
 
 def savings_phrase(reduction: int | None, suffix: str) -> str:
@@ -115,8 +138,8 @@ def savings_phrase(reduction: int | None, suffix: str) -> str:
 def format_statusline(today: object, month: object, *, color: bool = True) -> str:
     """Render the same two-window compression proxy used by OpenCode."""
 
-    today_reduction = token_reduction(today)
-    month_reduction = token_reduction(month)
+    today_reduction = measured_reduction(today)
+    month_reduction = measured_reduction(month)
     if not color:
         return f"● PC online · {savings_phrase(today_reduction, 'today')} · {savings_phrase(month_reduction, 'in 30d')}"
     return "".join((
@@ -165,7 +188,7 @@ def _read_response(response: _ReadableResponse, *, deadline: float) -> bytes:
         _set_response_timeout(response, _remaining_time(deadline))
         chunk = response.read(1)
         if not chunk:
-            return bytes(content)
+            return complete_body(response, bytes(content))
         content.extend(chunk)
         if len(content) > _MAX_RESPONSE_BYTES:
             raise ValueError("PowerContext statistics response is too large")  # noqa: TRY003
@@ -226,7 +249,7 @@ def failure_outcome(error: BaseException) -> str:
     if isinstance(error, ScopeBindingStatusError):
         return (
             "version_mismatch"
-            if error.status == 404 and error.path == "/v1/scope-bindings/resolve"
+            if error.status == 404 and error.path == "/v1/scope-bindings/resolve" and error.code is None
             else "invalid_response"
         )
     if isinstance(error, HTTPError):
@@ -235,7 +258,8 @@ def failure_outcome(error: BaseException) -> str:
         if error.code == 503:
             return "server_unavailable"
         return "invalid_response"
-    if isinstance(error, (OSError, TimeoutError)):
+    # http.client reports a truncated or malformed response as HTTPException, not OSError.
+    if isinstance(error, (OSError, TimeoutError, HTTPException)):
         return "server_unavailable"
     return "invalid_response"
 
@@ -252,9 +276,10 @@ def render(server_url: str) -> str:
         session_id = value.get("session_id")
         http_deadline = monotonic() + settings.http_budget_seconds
         scope_id = resolve_scope_id(
+            CLAUDE_CODE,
             cwd or os.getcwd(),
             session_id=session_id if isinstance(session_id, str) else None,
-            settings=settings,
+            settings=settings.scope_binding_settings(),
             deadline=http_deadline,
         )
         today = _load_stats(settings, scope_id, "today", deadline=http_deadline)

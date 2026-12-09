@@ -58,7 +58,10 @@ def character_token_estimator() -> TokenEstimator:
     """
 
     def count(text: str) -> int:
-        units = sum(1 if character.isascii() else _NON_ASCII_CHARACTER_UNITS for character in text)
+        size = len(text)
+        # Retained ASCII bytes count code points without a Python loop, including inputs with lone surrogates.
+        ascii_size = size if text.isascii() else len(text.encode("ascii", "ignore"))
+        units = ascii_size + (size - ascii_size) * _NON_ASCII_CHARACTER_UNITS
         return (units + _CHARACTER_UNITS_PER_TOKEN - 1) // _CHARACTER_UNITS_PER_TOKEN
 
     return TokenEstimator(
@@ -70,4 +73,19 @@ def character_token_estimator() -> TokenEstimator:
     )
 
 
-__all__ = ["TokenEstimator", "TokenEstimatorProfile", "character_token_estimator"]
+def resolve_token_estimator(profile: TokenEstimatorProfile) -> TokenEstimator:
+    """Return the estimator for one stable profile identity.
+
+    A deployment may only reference an estimator this build can actually run, so
+    an unknown identity is a configuration error rather than a silent fallback.
+    """
+
+    estimator = character_token_estimator()
+    if profile != estimator.profile:
+        raise ValueError(  # noqa: TRY003
+            f"unknown token estimator: {profile.estimator_id}@{profile.version}"
+        )
+    return estimator
+
+
+__all__ = ["TokenEstimator", "TokenEstimatorProfile", "character_token_estimator", "resolve_token_estimator"]

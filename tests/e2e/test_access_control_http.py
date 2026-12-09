@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,12 +25,18 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from powercontext.builtin.artifacts.atomic_memory.extraction import (
+    AtomicMemoryCandidate,
+    AtomicMemoryExtractionInput,
+    AtomicMemoryExtractionOutput,
+)
 from powercontext.builtin.artifacts.handoff import HandoffDraft, HandoffGenerationRequest, HandoffStatement
-from powercontext.builtin.artifacts.memory import MemoryCandidateRequest, MemoryEntryInput
+from powercontext.builtin.authz import AccessControlService, PrincipalRef, ResourceRef
+from powercontext.builtin.authz.composition import open_builtin_access_control, open_casbin_access_control
+from powercontext.builtin.inference import GenerationResult
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
 from powercontext.builtin.runtime.config import InferenceConfig, RuntimeConfig
-from powercontext.builtin.sources import ContentSource
-from powercontext.client import ForbiddenResponseError, PowerContextClient, UnavailableResponseError
+from powercontext.client import ForbiddenResponseError, PowerContextClient
 from powercontext.http import (
     AccessAction,
     AccessResourceType,
@@ -43,6 +51,7 @@ from powercontext.http import (
     CreateSourceRequest,
     FinalizeHandoffRequest,
     HandoffSelection,
+    ListAccessBindingsRequest,
     ListAccessResourcesRequest,
     ListArtifactsRequest,
     ListMemoryEntriesRequest,
@@ -52,8 +61,6 @@ from powercontext.http import (
     RevokeAccessBindingRequest,
 )
 from powercontext.server.authentication import StaticBearerAuthenticationProvider
-from powercontext.server.authz import AccessControlService, MemoryEntrySelector, PrincipalRef, ResourceRef
-from powercontext.server.authz.composition import open_builtin_access_control, open_casbin_access_control
 from powercontext.server.factory import create_server_app
 from powercontext.server.settings import (
     AccessControlConfig,
@@ -62,6 +69,8 @@ from powercontext.server.settings import (
     MetricsConfig,
     ServerSettings,
 )
+from tests.e2e.dream_support import atomic_memory_pipeline, memory_source_text
+from tests.e2e.server_storage import prepare_server_database
 
 ADMIN = PrincipalRef(type="service", id="admin")
 RECEIVER = PrincipalRef(type="user", id="bob")
@@ -81,24 +90,34 @@ class _DeterministicHandoffPipeline:
 
 
 class _ContentMemoryPipeline:
-    async def extract(self, request: MemoryCandidateRequest, /) -> tuple[MemoryEntryInput, ...]:
-        return tuple(
-            MemoryEntryInput(kind="fact", text=source.content, sources=(source,))
-            for source in request.sources
-            if isinstance(source, ContentSource)
+    async def generate(self, request: AtomicMemoryExtractionInput, /) -> GenerationResult[AtomicMemoryExtractionOutput]:
+        return GenerationResult(
+            output=AtomicMemoryExtractionOutput(
+                candidates=tuple(
+                    AtomicMemoryCandidate(
+                        kind="fact",
+                        text=text,
+                        evidence_ids=(evidence.evidence_id,),
+                        description="Extracted fixture fact",
+                    )
+                    for evidence in request.evidence
+                    if (text := memory_source_text(evidence)) is not None
+                )
+            )
         )
 
 
 def test_logical_handoff_grant_and_revoke_cross_the_public_server_boundary(tmp_path: Path) -> None:
     async def scenario() -> None:
         database = SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'runtime.db'}")
+        await asyncio.to_thread(prepare_server_database, ServerSettings(database=database))
         async with open_builtin_access_control(
             database,
             bootstrap_administrators=(ADMIN,),
             deployment_id=DEPLOYMENT_ID,
         ) as access_control:
             async with _client(
-                _app(database, access_control, ADMIN, "admin-token", tmp_path / "admin-scheduler.db"),
+                _app(database, access_control, ADMIN, "admin-token"),
                 "admin-token",
             ) as admin:
                 scope = await admin.create_scope(
@@ -160,7 +179,7 @@ def test_logical_handoff_grant_and_revoke_cross_the_public_server_boundary(tmp_p
                 assert committed.reference.revision == first_committed.reference.revision + 1
 
             async with _client(
-                _app(database, access_control, RECEIVER, "receiver-token", tmp_path / "receiver-scheduler.db"),
+                _app(database, access_control, RECEIVER, "receiver-token"),
                 "receiver-token",
             ) as receiver:
                 exact = await receiver.continue_handoff(
@@ -218,7 +237,7 @@ def test_logical_handoff_grant_and_revoke_cross_the_public_server_boundary(tmp_p
                 assert visible.items[0].model_dump(mode="json") == resource
 
             async with _client(
-                _app(database, access_control, ADMIN, "admin-token", tmp_path / "revoke-scheduler.db"),
+                _app(database, access_control, ADMIN, "admin-token"),
                 "admin-token",
             ) as admin:
                 revoked = await admin.revoke_access_binding(
@@ -231,7 +250,7 @@ def test_logical_handoff_grant_and_revoke_cross_the_public_server_boundary(tmp_p
                 assert revoked.state == "revoked"
 
             async with _client(
-                _app(database, access_control, RECEIVER, "receiver-token", tmp_path / "denied-scheduler.db"),
+                _app(database, access_control, RECEIVER, "receiver-token"),
                 "receiver-token",
             ) as receiver:
                 with pytest.raises(ForbiddenResponseError):
@@ -258,13 +277,14 @@ def test_logical_handoff_grant_and_revoke_cross_the_public_server_boundary(tmp_p
 def test_base_source_and_artifact_routes_preserve_access_boundaries(tmp_path: Path) -> None:
     async def scenario() -> None:
         database = SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'base-access-runtime.db'}")
+        await asyncio.to_thread(prepare_server_database, ServerSettings(database=database))
         async with open_builtin_access_control(
             database,
             bootstrap_administrators=(ADMIN,),
             deployment_id=DEPLOYMENT_ID,
         ) as access_control:
             async with _client(
-                _app(database, access_control, ADMIN, "admin-token", tmp_path / "base-admin-scheduler.db"),
+                _app(database, access_control, ADMIN, "admin-token"),
                 "admin-token",
             ) as admin:
                 scope = await admin.create_scope(
@@ -284,7 +304,7 @@ def test_base_source_and_artifact_routes_preserve_access_boundaries(tmp_path: Pa
                 )
 
             async with _client(
-                _app(database, access_control, RECEIVER, "receiver-token", tmp_path / "base-owner-scheduler.db"),
+                _app(database, access_control, RECEIVER, "receiver-token"),
                 "receiver-token",
             ) as owner:
                 source = await owner.create_source(
@@ -327,48 +347,39 @@ def test_base_source_and_artifact_routes_preserve_access_boundaries(tmp_path: Pa
                 memory = await owner.create_artifact(
                     scope.scope_id,
                     CreateArtifactRequest.model_validate({
-                        "family": "memory",
-                        "content": {"entries": [{"kind": "preference", "text": "Use concise answers."}]},
+                        "family": "atomic-memory",
+                        "content": {
+                            "kind": "preference",
+                            "text": "Use concise answers.",
+                            "description": "Explicit fixture memory",
+                        },
                     }),
                 )
-                memory_head = await owner.get_artifact(scope.scope_id, "memory", memory.artifact_id)
+                memory_head = await owner.get_artifact(scope.scope_id, "atomic-memory", memory.artifact_id)
                 assert memory_head is not None
-                first_entry_id = memory_head.content["manifest"]["entries"][0]["entry_id"]
                 revised_memory = await owner.replace_artifact(
                     scope.scope_id,
-                    "memory",
+                    "atomic-memory",
                     memory.artifact_id,
                     ReplaceArtifactRequest.model_validate({
                         "content": {
-                            "entries": [
-                                {
-                                    "entry_id": first_entry_id,
-                                    "kind": "preference",
-                                    "text": "Use concise Chinese answers.",
-                                },
-                                {"kind": "constraint", "text": "Do not expose credentials."},
-                            ]
+                            "kind": "preference",
+                            "text": "Use concise Chinese answers.",
+                            "description": "Explicit fixture memory",
                         }
                     }),
                     expected_etag='"revision:1"',
                 )
                 assert revised_memory.revision == 2
-                memory_entry_ids = {entry["entry_id"] for entry in revised_memory.content["manifest"]["entries"]}
-                assert len(memory_entry_ids) == 2
-                for entry_id in memory_entry_ids:
-                    relation = await access_control.artifact_owner(
-                        ResourceRef.artifact(
-                            scope.scope_id,
-                            family="memory",
-                            artifact_id=memory.artifact_id,
-                            selector=MemoryEntrySelector(entry_id=entry_id),
-                        )
-                    )
-                    assert relation is not None
-                    assert relation.owner == RECEIVER
+                assert revised_memory.content["text"] == "Use concise Chinese answers."
+                relation = await access_control.artifact_owner(
+                    ResourceRef.artifact(scope.scope_id, family="atomic-memory", artifact_id=memory.artifact_id)
+                )
+                assert relation is not None
+                assert relation.owner == RECEIVER
 
             async with _client(
-                _app(database, access_control, ADMIN, "admin-token", tmp_path / "base-share-scheduler.db"),
+                _app(database, access_control, ADMIN, "admin-token"),
                 "admin-token",
             ) as admin:
                 await admin.create_access_binding(
@@ -386,7 +397,7 @@ def test_base_source_and_artifact_routes_preserve_access_boundaries(tmp_path: Pa
                 )
 
             async with _client(
-                _app(database, access_control, VIEWER, "viewer-token", tmp_path / "base-viewer-scheduler.db"),
+                _app(database, access_control, VIEWER, "viewer-token"),
                 "viewer-token",
             ) as viewer:
                 head = await viewer.get_artifact(scope.scope_id, "experience", created.artifact_id)
@@ -421,19 +432,192 @@ def test_base_source_and_artifact_routes_preserve_access_boundaries(tmp_path: Pa
     asyncio.run(scenario())
 
 
+def test_query_parameters_cannot_override_path_authorization(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        database = SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'query-path-authz.db'}")
+        await asyncio.to_thread(prepare_server_database, ServerSettings(database=database))
+        async with open_builtin_access_control(
+            database,
+            bootstrap_administrators=(ADMIN,),
+            deployment_id=DEPLOYMENT_ID,
+        ) as access_control:
+            async with _client(
+                _app(database, access_control, ADMIN, "admin-token"),
+                "admin-token",
+            ) as admin:
+                allowed = await admin.create_scope(
+                    CreateScopeRequest(
+                        title="Allowed Scope",
+                        summary="The viewer may read this Scope.",
+                        idempotency_key="query-path-allowed",
+                    )
+                )
+                denied = await admin.create_scope(
+                    CreateScopeRequest(
+                        title="Denied Scope",
+                        summary="The viewer must not read this Scope.",
+                        idempotency_key="query-path-denied",
+                    )
+                )
+                await admin.create_access_binding(
+                    CreateAccessBindingRequest.model_validate({
+                        "subject": {"type": VIEWER.type, "id": VIEWER.id},
+                        "resource": {"type": "scope", "scope_id": allowed.scope_id},
+                        "role": "scope.viewer",
+                        "idempotency_key": "query-path-viewer",
+                    })
+                )
+
+            app = _app(database, access_control, VIEWER, "viewer-token")
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                    headers={"Authorization": "Bearer viewer-token"},
+                ) as viewer,
+            ):
+                denied_requests = (
+                    (f"/v1/scopes/{denied.scope_id}/artifacts/experience", {"scope_id": allowed.scope_id}),
+                    (
+                        f"/v1/scopes/{denied.scope_id}/artifacts/experience/missing/revisions",
+                        {"scope_id": allowed.scope_id, "family": "memory", "artifact_id": "allowed"},
+                    ),
+                    (f"/v1/scopes/{denied.scope_id}/dream", {"scope_id": allowed.scope_id}),
+                )
+                for path, params in denied_requests:
+                    denied_response = await viewer.get(path, params=params)
+                    assert denied_response.status_code == 403, path
+
+                strict_requests = (
+                    (f"/v1/scopes/{allowed.scope_id}/artifacts/experience", {"scope_id": allowed.scope_id}),
+                    (
+                        f"/v1/scopes/{allowed.scope_id}/artifacts/experience/missing/revisions",
+                        {"family": "memory", "artifact_id": "allowed"},
+                    ),
+                    (f"/v1/scopes/{allowed.scope_id}/dream", {"scope_id": allowed.scope_id}),
+                )
+                for path, params in strict_requests:
+                    unknown = await viewer.get(path, params=params)
+                    assert unknown.status_code == 422, path
+
+                duplicate = await viewer.get(
+                    f"/v1/scopes/{allowed.scope_id}/artifacts/experience",
+                    params=(("limit", "1"), ("limit", "2")),
+                )
+                assert duplicate.status_code == 422
+                repeated_tags = await viewer.get(
+                    f"/v1/scopes/{allowed.scope_id}/artifacts/experience",
+                    params=(("tag", "alpha"), ("tag", "beta")),
+                )
+                assert repeated_tags.status_code == 200
+
+    asyncio.run(scenario())
+
+
 def _scheduled_content_memory_worker(spec, assignment):
+    from powercontext.builtin.authz.worker import open_worker_security
     from powercontext.builtin.runtime.composition import open_builtin_contexts
     from powercontext.builtin.runtime.family_processing import process_family_invocation
-    from powercontext.server.processing_security import open_worker_security
 
     async def run():
         async with (
-            open_builtin_contexts(spec.config, candidate_pipeline=_ContentMemoryPipeline()) as contexts,
+            open_builtin_contexts(
+                spec.config, candidate_pipeline=atomic_memory_pipeline(_ContentMemoryPipeline())
+            ) as contexts,
             open_worker_security(spec.worker_security, contexts.database) as security,
         ):
             return await process_family_invocation(contexts, assignment, config=spec.config, security=security)
 
     return asyncio.run(run())
+
+
+@pytest.mark.parametrize("authentication", ["legacy", "identity-one", "identity-two"])
+def test_scope_access_does_not_depend_on_server_administrator_count(tmp_path: Path, authentication: str) -> None:
+    async def scenario() -> None:
+        seed_settings = ServerSettings(
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'scope-access.db'}"),
+            runtime=RuntimeConfig(artifact_processing_families=()),
+            metrics=MetricsConfig(enabled=False),
+            mcp=McpConfig(enabled=False),
+        )
+        seed_app = create_server_app(settings=seed_settings)
+        async with _client(seed_app, "unused-seed-token") as seed:
+            scope = await seed.create_scope(
+                CreateScopeRequest(title="Private Scope", summary="Existing data", idempotency_key="private-scope")
+            )
+            source = await seed.create_source(scope.scope_id, CreateSourceRequest(content="private evidence"))
+
+        token = "scope-access-test-token"  # noqa: S105 - test credential.
+        principal = PrincipalRef(type="service", id="server-token" if authentication == "legacy" else "admin")
+        auth = BearerAuthConfig(token=SecretStr(token))
+        if authentication != "legacy":
+            identities = tmp_path / "identities.json"
+            identities.write_text(
+                json.dumps({
+                    "identities": [
+                        {
+                            "credential_id": name,
+                            "token_digest": hashlib.sha256(
+                                (token if name == "admin" else token + "-other").encode()
+                            ).hexdigest(),
+                            "subject": {"type": "service", "id": name},
+                        }
+                        for name in (("admin", "other-admin") if authentication == "identity-two" else ("admin",))
+                    ]
+                })
+            )
+            identities.chmod(0o600)
+            auth = BearerAuthConfig(
+                identities_file=identities,
+                administrators=("service:admin", "service:other-admin")
+                if authentication == "identity-two"
+                else ("service:admin",),
+            )
+        app = create_server_app(
+            settings=ServerSettings(
+                database=seed_settings.database,
+                runtime=seed_settings.runtime,
+                metrics=seed_settings.metrics,
+                mcp=seed_settings.mcp,
+                access=AccessControlConfig(mode="enforced", deployment_id=DEPLOYMENT_ID),
+                auth=auth,
+            )
+        )
+        query = ListAccessBindingsRequest.model_validate({
+            "management_resource": {"type": "scope", "scope_id": scope.scope_id},
+            "subject": {"type": principal.type, "id": principal.id},
+        })
+        async with _client(app, token) as client:
+            assert not (await client.list_access_bindings(query)).items
+            if authentication == "legacy":
+                assert await client.get_source(scope.scope_id, "content", source.source_id) == source
+                assert {binding.role for binding in (await client.list_access_bindings(query)).items} == {
+                    "scope.viewer",
+                    "scope.contributor",
+                    "scope.reviewer",
+                    "scope.delegator",
+                }
+            else:
+                with pytest.raises(ForbiddenResponseError):
+                    await client.get_source(scope.scope_id, "content", source.source_id)
+                assert not (await client.list_access_bindings(query)).items
+                await client.create_access_binding(
+                    CreateAccessBindingRequest.model_validate({
+                        "subject": {"type": principal.type, "id": principal.id},
+                        "resource": {"type": "scope", "scope_id": scope.scope_id},
+                        "role": "scope.viewer",
+                        "idempotency_key": "explicit-scope-viewer",
+                    })
+                )
+                assert await client.get_source(scope.scope_id, "content", source.source_id) == source
+                with pytest.raises(ForbiddenResponseError):
+                    await client.create_source(scope.scope_id, CreateSourceRequest(content="viewer cannot write"))
+                assert {binding.role for binding in (await client.list_access_bindings(query)).items} == {
+                    "scope.viewer"
+                }
+
+    asyncio.run(scenario())
 
 
 def test_scheduled_memory_processing_uses_the_static_service_principal_as_owner(tmp_path: Path, monkeypatch) -> None:
@@ -456,7 +640,6 @@ def test_scheduled_memory_processing_uses_the_static_service_principal_as_owner(
                 metrics=MetricsConfig(enabled=False),
                 mcp=McpConfig(enabled=False),
             ),
-            scheduler_path=tmp_path / "scheduled-access.db",
         )
         async with _client(app, token) as client:
             scope = await client.create_scope(
@@ -475,12 +658,7 @@ def test_scheduled_memory_processing_uses_the_static_service_principal_as_owner(
             )
             entries = None
             for _ in range(1500):
-                try:
-                    entries = await client.list_memory_entries(ListMemoryEntriesRequest(scope_id=scope.scope_id))
-                except UnavailableResponseError as error:
-                    assert error.code == "artifact_owner_pending"
-                    await asyncio.sleep(0.02)
-                    continue
+                entries = await client.list_memory_entries(ListMemoryEntriesRequest(scope_id=scope.scope_id))
                 if entries.entries:
                     break
                 await asyncio.sleep(0.02)
@@ -491,13 +669,14 @@ def test_scheduled_memory_processing_uses_the_static_service_principal_as_owner(
                 ListAccessResourcesRequest(
                     action=AccessAction.ARTIFACT_READ,
                     resource_type=AccessResourceType.ARTIFACT,
-                    family="memory",
+                    family="atomic-memory",
                 )
             )
             assert visible.total == 1
             resource = visible.items[0].model_dump(mode="json")
-            assert resource["identity"]["family"] == "memory"
-            assert resource["selector"]["entry_id"] == entries.entries[0].citation.entry_id
+            assert resource["identity"]["family"] == "atomic-memory"
+            assert resource["identity"]["artifact_id"] == entries.entries[0].artifact.artifact_id
+            assert resource["selector"] is None
 
     asyncio.run(scenario())
 
@@ -509,12 +688,13 @@ def test_resource_discovery_includes_base_artifacts_under_scope_grants(
 ) -> None:
     async def scenario() -> None:
         database = SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'discovery.db'}")
+        await asyncio.to_thread(prepare_server_database, ServerSettings(database=database))
         open_access = open_builtin_access_control if provider == "builtin" else open_casbin_access_control
         async with open_access(
             database, bootstrap_administrators=(ADMIN,), deployment_id=DEPLOYMENT_ID
         ) as access_control:
             async with _client(
-                _app(database, access_control, ADMIN, "admin-token", tmp_path / "admin-scheduler.db"),
+                _app(database, access_control, ADMIN, "admin-token"),
                 "admin-token",
             ) as admin:
                 scopes = [
@@ -574,7 +754,7 @@ def test_resource_discovery_includes_base_artifacts_under_scope_grants(
                 limit=1,
             )
             async with _client(
-                _app(database, access_control, VIEWER, "viewer-token", tmp_path / "viewer-scheduler.db"),
+                _app(database, access_control, VIEWER, "viewer-token"),
                 "viewer-token",
             ) as viewer:
                 assert await viewer.get_artifact(scopes[0].scope_id, family, artifacts[1].artifact_id) is not None
@@ -593,7 +773,7 @@ def test_resource_discovery_includes_base_artifacts_under_scope_grants(
                     await viewer.get_artifact(scopes[1].scope_id, family, artifacts[2].artifact_id)
 
             async with _client(
-                _app(database, access_control, RECEIVER, "receiver-token", tmp_path / "receiver-scheduler.db"),
+                _app(database, access_control, RECEIVER, "receiver-token"),
                 "receiver-token",
             ) as receiver:
                 direct = await receiver.list_access_resources(query)
@@ -609,12 +789,13 @@ def test_resource_discovery_includes_base_artifacts_under_scope_grants(
 def test_server_administrators_discover_managed_resources_without_content_access(tmp_path: Path, provider: str) -> None:
     async def scenario() -> None:
         database = SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'admin-discovery.db'}")
+        await asyncio.to_thread(prepare_server_database, ServerSettings(database=database))
         open_access = open_builtin_access_control if provider == "builtin" else open_casbin_access_control
         async with open_access(
             database, bootstrap_administrators=(ADMIN,), deployment_id=DEPLOYMENT_ID
         ) as access_control:
             async with _client(
-                _app(database, access_control, ADMIN, "admin-token", tmp_path / "admin-scheduler.db"),
+                _app(database, access_control, ADMIN, "admin-token"),
                 "admin-token",
             ) as admin:
                 scope = await admin.create_scope(
@@ -655,7 +836,7 @@ def test_server_administrators_discover_managed_resources_without_content_access
                 action=AccessAction.SCOPE_ADMIN, resource_type=AccessResourceType.SCOPE, limit=1
             )
             async with _client(
-                _app(database, access_control, RECEIVER, "receiver-token", tmp_path / "receiver-scheduler.db"),
+                _app(database, access_control, RECEIVER, "receiver-token"),
                 "receiver-token",
             ) as receiver:
                 discovered: list[str] = []
@@ -691,7 +872,7 @@ def test_server_administrators_discover_managed_resources_without_content_access
                     await receiver.get_artifact(scope.scope_id, "experience", artifact.artifact_id)
 
             async with _client(
-                _app(database, access_control, VIEWER, "viewer-token", tmp_path / "viewer-scheduler.db"),
+                _app(database, access_control, VIEWER, "viewer-token"),
                 "viewer-token",
             ) as viewer:
                 direct = await viewer.list_access_resources(query.model_copy(update={"cursor": None}))
@@ -701,16 +882,15 @@ def test_server_administrators_discover_managed_resources_without_content_access
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("family", ["memory", "experience", "skill", "handoff", "profile"])
+@pytest.mark.parametrize("family", ["atomic-memory", "experience", "skill", "handoff", "profile"])
 def test_tag_owners_and_exact_viewers_preserve_scope_boundaries(tmp_path: Path, family: str) -> None:
     async def scenario() -> None:
         database = SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'tags.db'}")
+        await asyncio.to_thread(prepare_server_database, ServerSettings(database=database))
         async with open_builtin_access_control(
             database, bootstrap_administrators=(ADMIN,), deployment_id=DEPLOYMENT_ID
         ) as access:
-            async with _client(
-                _app(database, access, ADMIN, "admin-token", tmp_path / "admin.db"), "admin-token"
-            ) as admin:
+            async with _client(_app(database, access, ADMIN, "admin-token"), "admin-token") as admin:
                 scope = await admin.create_scope(
                     CreateScopeRequest(title="Private tags", summary="Scoped tag access", idempotency_key="tags")
                 )
@@ -722,13 +902,15 @@ def test_tag_owners_and_exact_viewers_preserve_scope_boundaries(tmp_path: Path, 
                         "idempotency_key": "tag-owner",
                     })
                 )
-            async with _client(
-                _app(database, access, RECEIVER, "owner-token", tmp_path / "owner.db"), "owner-token"
-            ) as owner:
+            async with _client(_app(database, access, RECEIVER, "owner-token"), "owner-token") as owner:
                 source = await owner.create_source(scope.scope_id, CreateSourceRequest(content="Tag access evidence"))
                 content = {
                     "profile": {"content": "# Profile\n\nTest before release."},
-                    "memory": {"entries": [{"kind": "fact", "text": "Private release rule"}]},
+                    "atomic-memory": {
+                        "kind": "fact",
+                        "text": "Private release rule",
+                        "description": "Explicit fixture memory",
+                    },
                     "experience": {
                         "situation": "Release",
                         "action": "Test",
@@ -763,23 +945,12 @@ def test_tag_owners_and_exact_viewers_preserve_scope_boundaries(tmp_path: Path, 
                 artifact = await owner.create_artifact(
                     scope.scope_id, CreateArtifactRequest.model_validate({"family": family, "content": content})
                 )
-                entry_id = None
-                if family == "memory":
-                    head = await owner.get_artifact(scope.scope_id, family, artifact.artifact_id)
-                    assert head is not None
-                    entry_id = head.content["manifest"]["entries"][0]["entry_id"]
 
                 async def read_tags(client):
-                    if entry_id is not None:
-                        return await client.get_memory_entry_tags(scope.scope_id, artifact.artifact_id, entry_id)
                     return await client.get_artifact_tags(scope.scope_id, family, artifact.artifact_id)
 
                 async def write_tags(client, etag):
                     request = ReplaceArtifactTagsRequest.model_validate({"tags": ["release", "客户A"]})
-                    if entry_id is not None:
-                        return await client.replace_memory_entry_tags(
-                            scope.scope_id, artifact.artifact_id, entry_id, request, expected_etag=etag
-                        )
                     return await client.replace_artifact_tags(
                         scope.scope_id, family, artifact.artifact_id, request, expected_etag=etag
                     )
@@ -787,17 +958,6 @@ def test_tag_owners_and_exact_viewers_preserve_scope_boundaries(tmp_path: Path, 
                 empty = await read_tags(owner)
                 assert empty is not None
                 saved = await write_tags(owner, empty.etag)
-                if family == "memory":
-                    container = await owner.get_artifact_tags(scope.scope_id, family, artifact.artifact_id)
-                    assert container is not None
-                    with pytest.raises(ForbiddenResponseError):
-                        await owner.replace_artifact_tags(
-                            scope.scope_id,
-                            family,
-                            artifact.artifact_id,
-                            ReplaceArtifactTagsRequest(tags=[]),
-                            expected_etag=container.etag,
-                        )
                 binding = await owner.create_access_binding(
                     CreateAccessBindingRequest.model_validate({
                         "subject": {"type": VIEWER.type, "id": VIEWER.id},
@@ -805,15 +965,13 @@ def test_tag_owners_and_exact_viewers_preserve_scope_boundaries(tmp_path: Path, 
                             "type": "artifact",
                             "scope_id": scope.scope_id,
                             "identity": {"family": family, "artifact_id": artifact.artifact_id},
-                            "selector": None if entry_id is None else {"type": "memory_entry", "entry_id": entry_id},
+                            "selector": None,
                         },
                         "role": "handoff.viewer" if family == "handoff" else "artifact.viewer",
                         "idempotency_key": "tag-viewer",
                     })
                 )
-            async with _client(
-                _app(database, access, VIEWER, "viewer-token", tmp_path / "viewer.db"), "viewer-token"
-            ) as viewer:
+            async with _client(_app(database, access, VIEWER, "viewer-token"), "viewer-token") as viewer:
                 visible = await read_tags(viewer)
                 assert visible is not None and visible.tag_set.tags == saved.tag_set.tags
                 with pytest.raises(ForbiddenResponseError):
@@ -822,20 +980,13 @@ def test_tag_owners_and_exact_viewers_preserve_scope_boundaries(tmp_path: Path, 
                     await viewer.query_artifact_tags(
                         scope.scope_id, QueryArtifactTagsRequest.model_validate({"tags": ["release"]})
                     )
-                if entry_id is not None:
-                    with pytest.raises(ForbiddenResponseError):
-                        await viewer.get_artifact_tags(scope.scope_id, "memory", artifact.artifact_id)
-            async with _client(
-                _app(database, access, ADMIN, "admin-token", tmp_path / "admin.db"), "admin-token"
-            ) as admin:
+            async with _client(_app(database, access, ADMIN, "admin-token"), "admin-token") as admin:
                 await admin.revoke_access_binding(
                     RevokeAccessBindingRequest(
                         binding_id=binding.binding_id, expected_version=binding.version, idempotency_key="revoke-tags"
                     )
                 )
-            async with _client(
-                _app(database, access, VIEWER, "viewer-token", tmp_path / "viewer.db"), "viewer-token"
-            ) as viewer:
+            async with _client(_app(database, access, VIEWER, "viewer-token"), "viewer-token") as viewer:
                 with pytest.raises(ForbiddenResponseError):
                     await read_tags(viewer)
 
@@ -847,7 +998,6 @@ def _app(
     access_control: AccessControlService,
     principal: PrincipalRef,
     token: str,
-    scheduler_path: Path,
 ):
     authentication = StaticBearerAuthenticationProvider(token, principal)
     return create_server_app(
@@ -860,7 +1010,6 @@ def _app(
             metrics=MetricsConfig(enabled=False),
             mcp=McpConfig(enabled=False),
         ),
-        scheduler_path=scheduler_path,
         handoff_pipeline=_DeterministicHandoffPipeline(),
         access_control=access_control,
         authentication_provider=authentication,

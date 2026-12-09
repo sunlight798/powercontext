@@ -23,6 +23,7 @@ transaction, and it is the only place that derives ledger events from evidence.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,18 +31,20 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from powercontext.artifacts import ArtifactRef, MemoryCitation
+from powercontext.artifacts import ArtifactRef
 from powercontext.builtin.artifacts.experience import Experience
 from powercontext.builtin.artifacts.experience.incubation import TASK_OUTCOME_SOURCE_KIND
 from powercontext.builtin.artifacts.experience.models import ExperienceContent
 from powercontext.builtin.artifacts.experience.recurrence import (
     RECURRENCE_REVIEW_STREAK_THRESHOLD,
     CandidateSetMode,
+    RecurrenceEffectiveness,
     RecurrenceMatch,
     RecurrenceRevisionProposal,
     TaskOutcomeItemRef,
     avoided_refs,
     candidate_set_digest,
+    effectiveness_from_counts,
     eligible_candidates,
     failure_item_text,
     failure_refs,
@@ -57,7 +60,6 @@ from powercontext.builtin.artifacts.handoff import Handoff
 from powercontext.builtin.artifacts.handoff.models import (
     HandoffArtifactCitation,
     HandoffContent,
-    HandoffMemoryCitation,
     HandoffSourceCitation,
 )
 from powercontext.builtin.evidence.models import EvidenceResolutionError
@@ -113,13 +115,56 @@ class RelationalRecurrenceLedger:
     ) -> tuple[RecurrenceRevisionProposal, ...]:
         """Record every event one incubation window proves, in evidence order."""
 
+        outcomes = tuple((row, outcome) for row in rows if (outcome := _task_outcome(row)) is not None)
+        if not outcomes:
+            return ()
+        # Every unlinked outcome matches against the same scope-head snapshot, and
+        # this method writes no artifacts, so read the snapshot at most once per window
+        # when an unrecorded failure item with available evidence actually needs it.
+        heads: _Contents | None = None
+
+        async def scope_heads() -> _Contents:
+            nonlocal heads
+            if heads is None:
+                heads = await self._experience_heads(connection)
+            return heads
+
         proposals: list[RecurrenceRevisionProposal] = []
-        for row in rows:
-            outcome = _task_outcome(row)
-            if outcome is None:
-                continue
-            proposals.extend(await self._record_outcome(connection, row, outcome))
+        for row, outcome in outcomes:
+            proposals.extend(await self._record_outcome(connection, row, outcome, scope_heads=scope_heads))
         return tuple(proposals)
+
+    async def effectiveness(
+        self,
+        connection: AsyncConnection,
+        artifact_ref: ArtifactRef,
+        signature_key: str,
+        /,
+    ) -> RecurrenceEffectiveness:
+        """Return the read-only effectiveness projection of one ledger bucket.
+
+        The database aggregates the event counts of
+        ``(scope_id, artifact_ref, signature_key)``, so the reading transfers at
+        most three rows and decodes no event. The aggregate still visits the
+        bucket's matching rows, so its cost grows with the bucket rather than
+        staying constant. This method appends nothing, caches nothing, and never
+        consults the current head, so the same ledger always yields the same
+        reading.
+        """
+
+        selected, recurred, avoided = await self.recurrence.event_counts_for_target(
+            connection,
+            self.scope_id,
+            artifact_ref,
+            signature_key,
+        )
+        return effectiveness_from_counts(
+            artifact_ref,
+            signature_key,
+            selected=selected,
+            recurred=recurred,
+            avoided=avoided,
+        )
 
     async def _record_outcome(
         self,
@@ -127,6 +172,8 @@ class RelationalRecurrenceLedger:
         row: StoredSource,
         outcome: TaskOutcome,
         /,
+        *,
+        scope_heads: Callable[[], Awaitable[_Contents]],
     ) -> tuple[RecurrenceRevisionProposal, ...]:
         link = await self._resolve_link(connection, outcome)
         if not isinstance(link, (_LinkedHandoff, type(None))):
@@ -134,12 +181,12 @@ class RelationalRecurrenceLedger:
         contents: _Contents = () if link is None else link.contents
         if link is not None:
             await self._record_selected(connection, row=row, link=link, contents=contents)
-        candidates: _Contents = contents if link is not None else await self._experience_heads(connection)
         matches = await self._freeze_matches(
             connection,
             row=row,
             outcome=outcome,
-            contents=candidates,
+            contents=None if link is None else contents,
+            load_contents=scope_heads if link is None else None,
             mode="handoff_citations" if link is not None else "scope_heads",
         )
         if link is not None:
@@ -272,8 +319,14 @@ class RelationalRecurrenceLedger:
         in statistics and proposes nothing.
         """
 
-        content = await self._experience_content(connection, artifact_ref)
-        if content is None or content.failure is None:
+        try:
+            target = await self.artifacts.get(connection, self.scope_id, artifact_ref)
+        except RepositoryNotFoundError:
+            return None
+        if not isinstance(target.content, ExperienceContent) or target.content.failure is None:
+            return None
+        content = target.content
+        if content.failure.repair_surface != _EXPERIENCE_CONTENT_SURFACE:
             return None
         try:
             current = await self.artifacts.latest(
@@ -281,20 +334,17 @@ class RelationalRecurrenceLedger:
                 self.scope_id,
                 artifact_ref.family,
                 artifact_ref.artifact_id,
+                known=target,
             )
         except RepositoryNotFoundError:
             return None
         if current.as_ref() != artifact_ref:
             return None
-        if content.failure.repair_surface != _EXPERIENCE_CONTENT_SURFACE:
-            return None
-        observations = await self.recurrence.observations(connection, self.scope_id)
-        verdicts = tuple(
-            observation
-            for observation in observations
-            if observation.artifact_ref == artifact_ref
-            and observation.signature_key == cue_key
-            and observation.event != "selected"
+        verdicts = await self.recurrence.verdicts_for_target(
+            connection,
+            self.scope_id,
+            artifact_ref,
+            cue_key,
         )
         streak = terminal_streak(verdicts)
         if streak < RECURRENCE_REVIEW_STREAK_THRESHOLD:
@@ -312,7 +362,8 @@ class RelationalRecurrenceLedger:
         *,
         row: StoredSource,
         outcome: TaskOutcome,
-        contents: _Contents,
+        contents: _Contents | None,
+        load_contents: Callable[[], Awaitable[_Contents]] | None = None,
         mode: CandidateSetMode,
     ) -> tuple[RecurrenceMatch, ...]:
         """Load or derive one matching decision per failure evidence item.
@@ -322,6 +373,7 @@ class RelationalRecurrenceLedger:
         """
 
         matches: list[RecurrenceMatch] = []
+        resolved_contents = contents
         for failure_ref in failure_refs(outcome, row.ref):
             existing = await self.recurrence.find_match(connection, self.scope_id, row.ref, failure_ref)
             if existing is not None:
@@ -332,14 +384,16 @@ class RelationalRecurrenceLedger:
                 continue
             if not await self._item_evidence_available(connection, item):
                 continue
+            if resolved_contents is None:
+                resolved_contents = () if load_contents is None else await load_contents()
             candidates = freeze_candidate_set(
                 mode=mode,
-                refs=tuple(ref for ref, _ in contents),
+                refs=tuple(ref for ref, _ in resolved_contents),
             )
-            eligible = eligible_candidates(failure_item_text(item), contents)
+            eligible = eligible_candidates(failure_item_text(item), resolved_contents)
             result = match_result(len(eligible))
             target = eligible[0] if result == "matched" else None
-            target_content = None if target is None else _content_of(contents, target)
+            target_content = None if target is None else _content_of(resolved_contents, target)
             match = RecurrenceMatch(
                 scope_id=self.scope_id,
                 task_outcome_ref=row.ref,
@@ -478,32 +532,26 @@ class RelationalRecurrenceLedger:
     async def _contents(self, connection: AsyncConnection, refs: tuple[ArtifactRef, ...], /) -> _Contents:
         if not refs:
             return ()
+        try:
+            artifacts = await self.artifacts.get_many(connection, self.scope_id, refs)
+        except RepositoryNotFoundError:
+            # get_many is all-or-nothing; skip missing revisions one by one as before.
+            artifacts = []
+            for ref in refs:
+                try:
+                    artifacts.append(await self.artifacts.get(connection, self.scope_id, ref))
+                except RepositoryNotFoundError:
+                    continue
         contents: list[tuple[ArtifactRef, ExperienceContent]] = []
-        for ref in refs:
-            try:
-                artifact = await self.artifacts.get(connection, self.scope_id, ref)
-            except RepositoryNotFoundError:
-                continue
+        for artifact in artifacts:
             if isinstance(artifact.content, ExperienceContent):
                 contents.append((artifact.as_ref(), artifact.content))
         return tuple(contents)
 
-    async def _experience_content(self, connection: AsyncConnection, ref: ArtifactRef, /) -> ExperienceContent | None:
-        try:
-            artifact = await self.artifacts.get(connection, self.scope_id, ref)
-        except RepositoryNotFoundError:
-            return None
-        return artifact.content if isinstance(artifact.content, ExperienceContent) else None
-
     async def _item_evidence_available(self, connection: AsyncConnection, item: Any, /) -> bool:
-        sources, artifacts, memory_citations = _citation_refs(getattr(item, "evidence", ()))
+        sources, artifacts = _citation_refs(getattr(item, "evidence", ()))
         try:
-            await self.evidence.validate(
-                connection,
-                sources=sources,
-                artifacts=artifacts,
-                memory_citations=memory_citations,
-            )
+            await self.evidence.validate(connection, sources=sources, artifacts=artifacts)
         except EvidenceResolutionError:
             return False
         return True
@@ -563,20 +611,15 @@ def _content_of(contents: _Contents, ref: ArtifactRef, /) -> ExperienceContent |
     return None
 
 
-def _citation_refs(
-    citations: tuple[Any, ...], /
-) -> tuple[tuple[SourceRef, ...], tuple[ArtifactRef, ...], tuple[MemoryCitation, ...]]:
+def _citation_refs(citations: tuple[Any, ...], /) -> tuple[tuple[SourceRef, ...], tuple[ArtifactRef, ...]]:
     sources: list[SourceRef] = []
     artifacts: list[ArtifactRef] = []
-    memory_citations: list[MemoryCitation] = []
     for citation in citations:
         if isinstance(citation, HandoffSourceCitation):
             sources.append(citation.source_ref)
         elif isinstance(citation, HandoffArtifactCitation):
             artifacts.append(citation.artifact_ref)
-        elif isinstance(citation, HandoffMemoryCitation):
-            memory_citations.append(citation.memory_citation)
-    return tuple(sources), tuple(artifacts), tuple(memory_citations)
+    return tuple(sources), tuple(artifacts)
 
 
 def _revision_reason(streak: int, ref: ArtifactRef, cue_key: str, /) -> str:

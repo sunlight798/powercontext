@@ -238,12 +238,13 @@ def test_render_fails_open_without_writing_diagnostics(statusline_module: Module
 
 
 @pytest.mark.parametrize(
-    ("status", "expected"),
+    ("status", "body", "expected"),
     [
-        (401, "PC auth failed"),
-        (404, "PC version mismatch"),
-        (503, "PC offline · run powercontext doctor"),
-        (500, "PC invalid response"),
+        (401, {"error": {"code": "failure"}}, "PC auth failed"),
+        (404, {"detail": "Not Found"}, "PC version mismatch"),
+        (404, {"error": {"code": "scope_not_found"}}, "PC invalid response"),
+        (503, {"error": {"code": "failure"}}, "PC offline · run powercontext doctor"),
+        (500, {"error": {"code": "failure"}}, "PC invalid response"),
     ],
 )
 def test_render_classifies_scope_failures(
@@ -251,18 +252,19 @@ def test_render_classifies_scope_failures(
     monkeypatch,
     tmp_path: Path,
     status: int,
+    body: dict[str, object],
     expected: str,
 ) -> None:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             self.rfile.read(length)
-            body = json.dumps({"error": {"code": "failure"}}).encode()
+            encoded = json.dumps(body).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(encoded)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(encoded)
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             pass
@@ -422,10 +424,64 @@ def test_render_classifies_stats_http_failures(
     assert expected in rendered
 
 
-def test_render_aborts_a_slow_scope_response_at_the_absolute_budget(
+@pytest.mark.parametrize("framing", ["chunked", "content-length"])
+def test_render_reports_a_truncated_stats_response_as_offline(
     statusline_module: ModuleType,
     monkeypatch,
     tmp_path: Path,
+    framing: str,
+) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            if self.path == "/v1/scope-bindings/resolve":
+                data = json.dumps({"scope_id": "project:test"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            # Close the connection inside the body, before the length its framing announced.
+            body = b'{"recall":'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            if framing == "chunked":
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"%x\r\n" % (len(body) + 32) + body)
+            else:
+                self.send_header("Content-Length", str(len(body) + 32))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    monkeypatch.setattr(
+        statusline_module.sys,
+        "stdin",
+        StringIO(json.dumps({"workspace": {"current_dir": str(tmp_path)}})),
+    )
+    with _serve(Handler) as server_url:
+        monkeypatch.setenv("POWERCONTEXT_CLAUDE_SERVER_URL", server_url)
+        rendered = statusline_module.render("http://127.0.0.1:9000")
+
+    assert "PC offline · run powercontext doctor" in rendered
+
+
+@pytest.mark.parametrize(
+    ("request_timeout", "http_budget"),
+    [("5.0", "0.2"), ("0.3", "2.0")],
+    ids=["absolute-budget", "request-timeout"],
+)
+def test_render_aborts_a_slow_scope_response_at_the_tighter_limit(
+    statusline_module: ModuleType,
+    monkeypatch,
+    tmp_path: Path,
+    request_timeout: str,
+    http_budget: str,
 ) -> None:
     stats_requests = 0
 
@@ -465,8 +521,8 @@ def test_render_aborts_a_slow_scope_response_at_the_absolute_budget(
     )
     with _serve(SlowScopeHandler) as server_url:
         monkeypatch.setenv("POWERCONTEXT_CLAUDE_SERVER_URL", server_url)
-        monkeypatch.setenv("POWERCONTEXT_CLAUDE_REQUEST_TIMEOUT_SECONDS", "5.0")
-        monkeypatch.setenv("POWERCONTEXT_CLAUDE_HTTP_BUDGET_SECONDS", "0.2")
+        monkeypatch.setenv("POWERCONTEXT_CLAUDE_REQUEST_TIMEOUT_SECONDS", request_timeout)
+        monkeypatch.setenv("POWERCONTEXT_CLAUDE_HTTP_BUDGET_SECONDS", http_budget)
         started = time.monotonic()
         rendered = statusline_module.render("http://127.0.0.1:9000")
         elapsed = time.monotonic() - started
@@ -570,3 +626,63 @@ def test_render_does_not_pair_another_servers_authorization_with_the_host_server
     assert "PC online" in rendered
     assert received
     assert {authorization for _, authorization in received} == {None}
+
+
+def _without_estimate() -> dict[str, object]:
+    """A valid window where estimation is disabled: no comparable preparations."""
+
+    return {
+        "recall": {
+            "estimator": None,
+            "totals": {
+                "preparations": 0,
+                "ready_preparations": 0,
+                "comparable_preparations": 0,
+                "baseline_tokens": 0,
+                "recalled_tokens": 0,
+                "token_reduction": 0,
+            },
+        }
+    }
+
+
+def test_a_window_without_estimates_reads_as_unavailable_not_zero(statusline_module: ModuleType) -> None:
+    assert statusline_module.format_statusline(_without_estimate(), _without_estimate(), color=False) == (
+        "● PC online · no data today · no data in 30d"
+    )
+    # A window that measured comparable preparations still reports a genuine zero.
+    assert statusline_module.format_statusline(_stats(0), _stats(0), color=False) == (
+        "● PC online · saved 0 today · saved 0 in 30d"
+    )
+
+
+def test_render_keeps_a_response_without_estimates_online(
+    statusline_module: ModuleType,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(
+        statusline_module.sys,
+        "stdin",
+        StringIO(json.dumps({"workspace": {"current_dir": str(tmp_path)}})),
+    )
+    with _serve(_stats_handler(_without_estimate())) as server_url:
+        monkeypatch.setenv("POWERCONTEXT_CLAUDE_SERVER_URL", server_url)
+        rendered = statusline_module.render("http://127.0.0.1:9000")
+
+    assert "PC online" in rendered
+    assert "no data today" in rendered
+
+
+def test_the_reduction_helpers_return_an_int_or_none_not_the_totals(statusline_module: ModuleType) -> None:
+    """A well-formed window yields numbers, never the validated totals mapping.
+
+    The display helper resolves a missing estimate to ``None`` (unavailable), while
+    the validity helper still reads the well-formed zero so the integration stays
+    online.
+    """
+
+    assert statusline_module.token_reduction(_without_estimate()) == 0
+    assert statusline_module.measured_reduction(_without_estimate()) is None
+    assert statusline_module.token_reduction(_stats(0)) == 0
+    assert statusline_module.measured_reduction(_stats(0)) == 0

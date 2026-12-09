@@ -1,0 +1,8 @@
+{
+  "name": "powercontext-dsh-config-runtime-tests",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@deepseek-ai/dsh-app-boot": "0.2.2-alpha.2"
+  }
+}

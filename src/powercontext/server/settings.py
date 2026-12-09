@@ -20,14 +20,17 @@ from collections.abc import Mapping
 from contextlib import suppress
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, InitSettingsSource, PydanticBaseSettingsSource, SettingsConfigDict
+from typing_extensions import override
 
 from powercontext.builtin.artifacts.skill import AgentSkillTarget
+from powercontext.builtin.code.models import CodeConfig
 from powercontext.builtin.persistence.oceanbase import OceanBaseConfig
+from powercontext.builtin.persistence.seekdb import SeekDBConfig
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
 from powercontext.builtin.runtime.config import (
     DatabaseConfig,
@@ -36,7 +39,8 @@ from powercontext.builtin.runtime.config import (
     InferenceConfig,
     RuntimeConfig,
 )
-from powercontext.paths import default_database_path, default_seekdb_path, sqlite_url
+from powercontext.limits import MAX_SOURCE_CONTENT_CHARS, MAX_SOURCE_CONTENT_CHARS_CEILING
+from powercontext.paths import default_database_path, default_seekdb_path, powercontext_data_dir, sqlite_url
 from powercontext.transport import is_loopback_host
 
 _UNSAFE_BIND_MESSAGE = (
@@ -109,10 +113,29 @@ def is_unauthenticated_non_loopback_bind(
 
 
 class HttpConfig(BaseModel):
-    """HTTP listener configuration."""
+    """HTTP listener and process-local admission configuration."""
 
     host: str = "127.0.0.1"
     port: int = Field(default=8000, ge=1, le=65535)
+    uds: Path | None = None
+    uds_external_scheme: Literal["http", "https"] | None = None
+    max_request_body_bytes: int = Field(default=16 * 1024 * 1024, gt=0)
+    max_concurrent_requests: int = Field(default=64, gt=0)
+
+    @field_validator("uds", mode="before")
+    @classmethod
+    def validate_uds(cls, value: object) -> object:
+        if value is None:
+            return None
+        from powercontext.server.uds import validate_socket_path
+
+        return validate_socket_path(value)
+
+    @model_validator(mode="after")
+    def require_uds_for_external_scheme(self) -> HttpConfig:
+        if self.uds_external_scheme is not None and self.uds is None:
+            raise ValueError("HTTP_UDS_EXTERNAL_SCHEME requires HTTP_UDS")  # noqa: TRY003
+        return self
 
 
 class McpConfig(BaseModel):
@@ -135,16 +158,18 @@ class BearerAuthConfig(BaseModel):
 
     enabled: bool = False
     token: SecretStr | None = Field(default=None, repr=False)
+    identities_file: Path | None = None
+    administrators: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def require_token_when_enabled(self) -> BearerAuthConfig:
-        if self.enabled and (self.token is None or not self.token.get_secret_value()):
+        if self.enabled and self.identities_file is None and (self.token is None or not self.token.get_secret_value()):
             raise MissingBearerTokenError("Bearer token is required when authentication is enabled")  # noqa: TRY003
         return self
 
 
 class DashboardConfig(BaseModel):
-    """Optional personal and demonstration UI using static Bearer authentication."""
+    """Optional personal and demonstration UI sharing the Server access mode."""
 
     enabled: bool = False
 
@@ -164,6 +189,18 @@ class ServerLoggingConfig(BaseModel):
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     format: Literal["console", "json"] = "console"
     access: bool = True
+    file: bool = False
+    directory: Path = Field(default_factory=lambda: powercontext_data_dir() / "logs")
+    max_bytes: int = Field(default=20 * 1024 * 1024, gt=0)
+    backup_count: int = Field(default=10, ge=1)
+    compression: Literal["none", "gzip"] = "gzip"
+
+    @field_validator("directory")
+    @classmethod
+    def resolve_directory(cls, value: Path) -> Path:
+        return value.expanduser().resolve()
+
+    otlp_enabled: bool = False
 
     @field_validator("level", mode="before")
     @classmethod
@@ -175,6 +212,7 @@ class MetricsConfig(BaseModel):
     """Prometheus metrics exposed by the Server."""
 
     enabled: bool = True
+    background_port: int = Field(default=8001, ge=1, le=65535)
 
 
 class TracingConfig(BaseModel):
@@ -210,11 +248,47 @@ class ServerSettings(BaseSettings):
     tracing: TracingConfig = Field(default_factory=TracingConfig)
     cursor_signing_secret: SecretStr | None = Field(default=None, repr=False)
     handoff_generation_verification_secrets: tuple[SecretStr, ...] = Field(default=(), max_length=8, repr=False)
+    code: CodeConfig = Field(default_factory=CodeConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    plugins_dir: Path | None = None
+    # How often each Server process rescans plugins_dir for added, changed, and removed plugins; 0 turns it off.
+    plugins_rescan_seconds: float = Field(default=60, ge=0)
+    # Ceiling on plugin route request and response bodies; a route may declare a lower limit.
+    plugin_api_max_body_bytes: int = Field(default=32 * 1024 * 1024, ge=1024)
+    # Per-plugin ceilings on host processes, by plugin name, replacing the plugin's declared host_processes.
+    plugin_host_processes: dict[str, Annotated[int, Field(ge=1)]] = Field(default_factory=dict)
+    # Ceiling on host processes of all plugins; each plugin's first process starts regardless.
+    plugin_total_host_processes: int | None = Field(default=None, ge=1)
     database: DatabaseConfig = Field(default_factory=_default_database, discriminator="kind")
     handoff_report: HandoffReportConfig = Field(default_factory=HandoffReportConfig)
+    # Effective maximum characters accepted in one Content Source capture on this deployment.
+    source_content_max_chars: int = Field(default=MAX_SOURCE_CONTENT_CHARS, ge=1, le=MAX_SOURCE_CONTENT_CHARS_CEILING)
     inference: InferenceConfig = Field(default_factory=InferenceConfig)
     external_skills: ExternalSkillsConfig = Field(default_factory=ExternalSkillsConfig)
+
+    @classmethod
+    @override
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        if isinstance(init_settings, InitSettingsSource) and init_settings.nested_model_default_partial_update:
+            database = init_settings.init_kwargs.get("database")
+            if isinstance(database, SeekDBConfig) and "database" not in database.model_fields_set:
+                # BaseSettings serializes nested model defaults before validation. Keep an
+                # omitted name implicit so legacy detection and environment selection work.
+                init_settings.init_kwargs["database"] = database.model_dump(exclude={"database"})
+            runtime = init_settings.init_kwargs.get("runtime")
+            if isinstance(runtime, RuntimeConfig) and "atomic_memory_processing_mode" not in runtime.model_fields_set:
+                # Preserve an omitted mode for environment overrides and the Gateway deployment default.
+                init_settings.init_kwargs["runtime"] = runtime.model_dump(exclude={"atomic_memory_processing_mode"})
+        return super().settings_customise_sources(
+            settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+        )
 
     @field_validator("cursor_signing_secret")
     @classmethod
@@ -242,6 +316,15 @@ class ServerSettings(BaseSettings):
     def configure_default_local_skill_targets(self) -> ServerSettings:
         if "external_skills" not in self.model_fields_set:
             self.external_skills = _default_local_external_skills(self.workspace)
+        return self
+
+    @model_validator(mode="after")
+    def configure_gateway_memory_processing(self) -> ServerSettings:
+        if (
+            self.inference.prefix_extraction_gateway_url is not None
+            and "atomic_memory_processing_mode" not in self.runtime.model_fields_set
+        ):
+            self.runtime = self.runtime.model_copy(update={"atomic_memory_processing_mode": "one_pass"})
         return self
 
     @field_validator("public_url")
@@ -303,23 +386,36 @@ class ServerSettings(BaseSettings):
         return {"kind": "sqlite", "url": _default_database().url, **value}
 
     @model_validator(mode="after")
-    def reject_unauthenticated_non_loopback_bind(self) -> ServerSettings:
+    def reject_unauthenticated_non_loopback_bind(self) -> ServerSettings:  # noqa: C901 - coupled deployment constraints
+        if self.http.uds is not None and self.runtime.artifact_processing_role == "background":
+            raise ValueError("HTTP_UDS requires an API listener; role=background is not supported")  # noqa: TRY003
         if self.access.background_principal_description is not None and self.access.background_principal_id is None:
             raise ValueError("ACCESS_BACKGROUND_PRINCIPAL_DESCRIPTION requires BACKGROUND_PRINCIPAL_ID")  # noqa: TRY003
         if self.auth.enabled:
             self.access.mode = "enforced"
-        if self.dashboard.enabled and (
-            self.access.mode != "enforced" or self.auth.token is None or not self.auth.token.get_secret_value()
+        if self.auth.identities_file is not None:
+            if self.auth.token is not None:
+                raise ValueError("Configure either the identity map or the legacy token")  # noqa: TRY003
+            if self.access.mode != "enforced":
+                raise ValueError("An identity map requires enforced Access Mode")  # noqa: TRY003
+        if (
+            self.dashboard.enabled
+            and self.access.mode == "enforced"
+            and (self.auth.token is None or not self.auth.token.get_secret_value())
         ):
-            raise ValueError("DASHBOARD_ENABLED requires ACCESS_MODE=enforced and AUTH_TOKEN")  # noqa: TRY003
+            raise ValueError("DASHBOARD_ENABLED with ACCESS_MODE=enforced requires AUTH_TOKEN")  # noqa: TRY003
         if self.access.mode == "disabled" and self.auth.token is not None:
             raise ValueError("AUTH_TOKEN requires ACCESS_MODE=enforced or legacy AUTH_ENABLED=true")  # noqa: TRY003
         if self.access.mode == "disabled" and self.access.background_principal_id is not None:
             raise ValueError("ACCESS_MODE=disabled cannot configure a background Principal")  # noqa: TRY003
-        if self.runtime.artifact_processing_role != "background" and is_unauthenticated_non_loopback_bind(
-            host=self.http.host,
-            auth_enabled=self.access.mode != "disabled",
-            allow_unauthenticated_non_loopback=self.allow_unauthenticated_non_loopback,
+        if (
+            self.http.uds is None
+            and (self.runtime.artifact_processing_role != "background" or self.metrics.enabled)
+            and is_unauthenticated_non_loopback_bind(
+                host=self.http.host,
+                auth_enabled=self.access.mode != "disabled",
+                allow_unauthenticated_non_loopback=self.allow_unauthenticated_non_loopback,
+            )
         ):
             raise UnauthenticatedNonLoopbackBindError(_UNSAFE_BIND_MESSAGE)
         if not isinstance(self.database, OceanBaseConfig) and self.runtime.artifact_processing_role != "all":

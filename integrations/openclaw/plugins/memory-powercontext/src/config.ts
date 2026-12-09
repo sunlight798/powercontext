@@ -25,12 +25,14 @@ export type PowerContextConfig = {
   allowInsecureHttp: boolean;
   scopeId?: string;
   tokenEnv: string;
+  caFile?: string;
   timeoutMs: number;
   prepareMaxBytes: number;
   contextAssembly?: Record<string, unknown>;
   autoRecall: boolean;
   autoCapture: boolean;
   captureMaxChars: number;
+  flushMaxCalls: number;
 };
 
 const DEFAULT_CONFIG: PowerContextConfig = {
@@ -41,6 +43,7 @@ const DEFAULT_CONFIG: PowerContextConfig = {
   autoRecall: true,
   autoCapture: true,
   captureMaxChars: 4000,
+  flushMaxCalls: 4,
 };
 
 function readPluginConfig(config: OpenClawConfig | undefined, fallback: unknown): Record<string, unknown> {
@@ -73,11 +76,13 @@ export function resolvePowerContextConfig(
       ? raw.tokenEnv.trim()
       : DEFAULT_CONFIG.tokenEnv;
   const scopeId = typeof raw.scopeId === "string" && raw.scopeId.trim() ? raw.scopeId.trim() : undefined;
+  const caFile = typeof raw.caFile === "string" && raw.caFile.trim() ? raw.caFile.trim() : undefined;
   return {
     ...DEFAULT_CONFIG,
     allowInsecureHttp: transport.allowInsecureHttp,
     ...(endpoint ? { endpoint } : {}),
     ...(scopeId ? { scopeId } : {}),
+    ...(caFile ? { caFile } : {}),
     tokenEnv,
     ...(assembly !== undefined ? { contextAssembly: structuredClone(assembly as Record<string, unknown>) } : {}),
     timeoutMs: boundedInteger(raw.timeoutMs, DEFAULT_CONFIG.timeoutMs, 250, 15000),
@@ -85,6 +90,7 @@ export function resolvePowerContextConfig(
     autoRecall: raw.autoRecall !== false,
     autoCapture: raw.autoCapture !== false,
     captureMaxChars: boundedInteger(raw.captureMaxChars, DEFAULT_CONFIG.captureMaxChars, 128, 20000),
+    flushMaxCalls: boundedInteger(raw.flushMaxCalls, DEFAULT_CONFIG.flushMaxCalls, 1, 16),
   };
 }
 

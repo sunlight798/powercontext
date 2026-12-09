@@ -14,29 +14,44 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import plistlib
 import re
+import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, closing, contextmanager, suppress
 from importlib.metadata import version
 from pathlib import Path
+from socketserver import BaseRequestHandler, TCPServer
+from threading import Thread
 from typing import Any
 
+import httpx
 import pytest
+from alembic import command
+from sqlalchemy import create_engine
+from typer.testing import CliRunner
 
+from powercontext.builtin.persistence.migrations.deployment import deployment_runner, server_bundle
+from powercontext.cli.app import create_cli
+from powercontext.server import database_migration
+from powercontext.server.cli import app as server_app
+from powercontext.server.configuration import server_settings_context
 from powercontext.service.adapters.base import NativeServiceAdapter, service_python_executable
 from powercontext.service.adapters.launchd import LaunchdUserAdapter
 from powercontext.service.adapters.systemd import SystemdUserAdapter
 from powercontext.service.adapters.windows import WindowsTaskSchedulerAdapter
 from powercontext.service.controller import ServiceController
+from powercontext.service.environment import load_protected_environment_file
 from powercontext.service.model import (
     DEFINITION_VERSION,
     OWNERSHIP_MARKER,
@@ -96,6 +111,450 @@ def test_native_personal_service_lifecycle(tmp_path: Path) -> None:
         assert not adapter.artifact_path.exists()
     finally:
         _capture_native_failure(adapter, tmp_path)
+        _cleanup(adapter)
+
+
+def test_native_maintenance_preserves_registration_and_original_running_state(tmp_path: Path) -> None:
+    """The manager must not recreate an old writer while a migration owns maintenance."""
+
+    adapter = _native_adapter(suffix="maintenance")
+    controller = ServiceController(adapter)
+    environment = _environment_file(tmp_path)
+    try:
+        assert controller.install(env_file=environment).ok
+        original = adapter.inspect().definition
+        summary = controller.maintenance_summary(env_file=environment)
+        assert summary.originally_running
+        with controller.maintenance(expected_fingerprint=summary.fingerprint, env_file=environment) as session:
+            assert adapter.inspect().definition == original
+            assert controller.maintenance_path.exists()
+            # Cross the native RestartSec/ThrottleInterval boundary so a
+            # KeepAlive/retry policy cannot silently restart the old process.
+            time.sleep(6)
+            assert adapter.manager_state() in {ManagerState.INACTIVE, ManagerState.FAILED}
+            assert session.complete().ok
+        assert not controller.maintenance_path.exists()
+
+        controller.stop()
+        stopped = controller.maintenance_summary(env_file=environment)
+        assert not stopped.originally_running
+        with controller.maintenance(expected_fingerprint=stopped.fingerprint, env_file=environment) as session:
+            session.complete()
+        assert adapter.inspect().definition == stopped.target_definition
+        assert adapter.manager_state() in {ManagerState.INACTIVE, ManagerState.FAILED}
+        assert controller.start().ok
+    finally:
+        _capture_native_failure(adapter, tmp_path)
+        with suppress(Exception):
+            controller.uninstall()
+        _cleanup(adapter)
+
+
+def test_native_public_migration_upgrades_a_stopped_historical_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the installed CLI, frozen SQLite baseline and real native manager together."""
+
+    adapter = _native_adapter(suffix="database-upgrade")
+    controller = ServiceController(adapter)
+    environment = _environment_file(tmp_path)
+    database = tmp_path / "data" / "powercontext.db"
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with server_settings_context(env_file=environment) as settings:
+        runner = deployment_runner(settings)
+    bundle = server_bundle()
+    engine = create_engine(f"sqlite:///{database.as_posix()}")
+    try:
+        with engine.begin() as connection:
+            config = bundle.config(connection)
+            config.attributes["configuration"] = runner.configuration
+            command.upgrade(config, "s1300")
+            connection.exec_driver_sql("DROP TABLE pc_schema_revision")
+            connection.exec_driver_sql(
+                "INSERT INTO pc_scopes (scope_id,title,summary,scope_id_search,title_search,summary_search,version) "
+                "VALUES ('historical','retained title','retained summary','historical','retained title','retained summary',1)"
+            )
+    finally:
+        engine.dispose()
+    port = _service_port(tmp_path)
+    assert port is not None
+    # A stopped registration represents the historical deployment. Its database
+    # comes from frozen migration resources, not an installed 1.3.0 executable.
+    definition = ServiceDefinition(
+        ownership=OWNERSHIP_MARKER,
+        definition_version=DEFINITION_VERSION,
+        package_version="frozen-s1300-fixture",
+        python_executable=service_python_executable(),
+        endpoint=f"http://127.0.0.1:{port}",
+        data_dir=str(database.parent),
+        env_file=load_protected_environment_file(environment).identity,
+    )
+    try:
+        adapter.write(adapter.render(definition))
+        adapter.update_suspended()
+        controller.stop()
+        # Select only this uniquely named native registration; all manager,
+        # database, backup and readiness operations remain real.
+        monkeypatch.setattr(database_migration, "ServiceController", lambda: controller)
+        cli = create_cli([server_app])
+        reviewed = _native_migration_command(cli, environment, "plan")
+        assert reviewed["state"] == "migration_required"
+        assert reviewed["service"]["originally_running"] is False
+
+        result = _native_migration_command(
+            cli,
+            environment,
+            "apply",
+            "--backup",
+            "auto",
+            "--plan-id",
+            reviewed["plan_id"],
+            "--yes",
+            "--maintenance-confirmed",
+        )
+
+        assert result["server_ready"] is True
+        assert result["backup_state"] == "completed"
+        assert result["backup_ref"] and Path(result["backup_ref"]).is_file()
+        assert runner.verify().state == "ready"
+        assert adapter.manager_state() in {ManagerState.INACTIVE, ManagerState.FAILED}
+        with closing(sqlite3.connect(database)) as connection:
+            assert connection.execute("SELECT title,summary FROM pc_scopes WHERE scope_id='historical'").fetchone() == (
+                "retained title",
+                "retained summary",
+            )
+        assert controller.maintenance_path.exists()
+        assert controller.start().ok, _failure_diagnostics(adapter, tmp_path)
+        assert not controller.maintenance_path.exists()
+    finally:
+        _capture_native_failure(adapter, tmp_path)
+        with suppress(Exception):
+            controller.uninstall()
+        _cleanup(adapter)
+
+
+def test_native_public_migration_of_ready_storage_restores_a_running_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reviewed ready-database retry must still finish native service maintenance."""
+
+    adapter = _native_adapter(suffix="ready-database")
+    controller = ServiceController(adapter)
+    environment = _environment_file(tmp_path)
+    try:
+        assert controller.install(env_file=environment).ok
+        monkeypatch.setattr(database_migration, "ServiceController", lambda: controller)
+        cli = create_cli([server_app])
+        reviewed = _native_migration_command(cli, environment, "plan")
+        assert reviewed["state"] == "ready"
+        assert reviewed["service"]["originally_running"] is True
+
+        result = _native_migration_command(
+            cli,
+            environment,
+            "apply",
+            "--backup",
+            "auto",
+            "--plan-id",
+            reviewed["plan_id"],
+            "--yes",
+            "--maintenance-confirmed",
+        )
+
+        assert result["server_ready"] is True and result["changed"] is False
+        assert controller.status().ok, _failure_diagnostics(adapter, tmp_path)
+        assert adapter.manager_state() is ManagerState.ACTIVE
+        assert not controller.maintenance_path.exists()
+    finally:
+        _capture_native_failure(adapter, tmp_path)
+        with suppress(Exception):
+            controller.uninstall()
+        _cleanup(adapter)
+
+
+@pytest.mark.parametrize(
+    ("originally_running", "failure"),
+    [(True, None), (False, None), (True, "backup"), (False, "backup"), (True, "startup"), (True, "switch")],
+    ids=["running", "stopped", "backup-retry-running", "backup-retry-stopped", "startup-retry", "switch-retry"],
+)
+def test_native_public_migration_switches_an_installed_130_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, originally_running: bool, failure: str | None
+) -> None:
+    """Upgrade storage populated by the released service through its actual native manager."""
+
+    source = Path(os.environ["POWERCONTEXT_NATIVE_UPGRADE_SOURCE_PYTHON"])
+    source_version = _run(
+        str(source), "-I", "-c", 'from importlib.metadata import version; print(version("powercontext"))'
+    ).stdout.strip()
+    assert source_version == "1.3.0"
+    source_launcher = source.with_name("pythonw.exe") if os.name == "nt" else source
+    assert source_launcher.is_file()
+    adapter = _native_adapter(suffix=f"installed-upgrade-{'running' if originally_running else 'stopped'}")
+    controller = ServiceController(adapter)
+    environment = _environment_file(tmp_path)
+    with environment.open("a", encoding="utf-8") as output:
+        output.write(
+            "POWERCONTEXT_SERVER_AUTH_TOKEN=native-upgrade-fixture-token\nPOWERCONTEXT_SERVER_ACCESS_MODE=enforced\n"
+        )
+    port = _service_port(tmp_path)
+    assert port is not None
+    definition = ServiceDefinition(
+        ownership=OWNERSHIP_MARKER,
+        definition_version=DEFINITION_VERSION,
+        package_version=source_version,
+        python_executable=str(source_launcher.absolute()),
+        endpoint=f"http://127.0.0.1:{port}",
+        data_dir=str(tmp_path / "data"),
+        env_file=load_protected_environment_file(environment).identity,
+    )
+    try:
+        adapter.write(adapter.render(definition))
+        adapter.update_suspended()
+        # Starting a valid older executable intentionally leaves a stale-version
+        # status until migration switches the registration to this environment.
+        try:
+            controller.start()
+        except ServiceError as error:
+            pytest.fail(f"{error}\n\n{_failure_diagnostics(adapter, tmp_path)}")
+        assert adapter.manager_state() is ManagerState.ACTIVE, _failure_diagnostics(adapter, tmp_path)
+        with httpx.Client(
+            base_url=definition.endpoint,
+            headers={"Authorization": "Bearer native-upgrade-fixture-token"},
+            timeout=30,
+            trust_env=False,
+        ) as client:
+            created = client.post(
+                "/v1/scopes",
+                json={
+                    "title": "Installed service upgrade",
+                    "summary": "Preserve data across the native executable switch.",
+                    "idempotency_key": "native-installed-upgrade",
+                },
+            )
+            assert created.is_success, created.text
+            scope_id = created.json()["scope_id"]
+            if not originally_running:
+                controller.stop()
+            # Select this isolated registration; the manager and migration remain real.
+            monkeypatch.setattr(database_migration, "ServiceController", lambda: controller)
+            cli = create_cli([server_app])
+            reviewed = _native_migration_command(cli, environment, "plan")
+            assert reviewed["state"] == "migration_required"
+            assert reviewed["service"]["originally_running"] is originally_running
+            assert reviewed["service"]["definition"]["python_executable"] == definition.python_executable
+            assert reviewed["service"]["target_definition"]["python_executable"] == service_python_executable()
+            database = tmp_path / "data" / "powercontext.db"
+            if failure == "backup":
+                blocked_directory = database.with_name(database.name + ".pc-migration-backups")
+                blocked_directory.write_text("Backup storage is unavailable.", encoding="utf-8")
+                failed = CliRunner().invoke(
+                    cli,
+                    [
+                        "server",
+                        "db-migrate",
+                        "apply",
+                        "--env-file",
+                        str(environment),
+                        "--manage-service",
+                        "--backup",
+                        "auto",
+                        "--plan-id",
+                        reviewed["plan_id"],
+                        "--yes",
+                        "--maintenance-confirmed",
+                    ],
+                )
+                assert failed.exit_code == 1, failed.output
+                assert json.loads(failed.output)["error"] == "backup_failed"
+                assert adapter.manager_state() in {ManagerState.INACTIVE, ManagerState.FAILED}
+                assert controller.maintenance_path.exists()
+                assert adapter.inspect().definition == definition
+                with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as unchanged:
+                    assert unchanged.execute(
+                        "SELECT title FROM pc_scopes WHERE scope_id=?", (scope_id,)
+                    ).fetchone() == ("Installed service upgrade",)
+                    assert (
+                        unchanged.execute("SELECT name FROM sqlite_master WHERE name='pc_schema_revision'").fetchall()
+                        == []
+                    )
+                blocked_directory.unlink()
+                reviewed = _native_migration_command(cli, environment, "plan")
+                assert reviewed["service"]["originally_running"] is originally_running
+            with _native_upgrade_fault(adapter, port, failure, monkeypatch):
+                applied = CliRunner().invoke(
+                    cli,
+                    [
+                        "server",
+                        "db-migrate",
+                        "apply",
+                        "--env-file",
+                        str(environment),
+                        "--manage-service",
+                        "--backup",
+                        "auto",
+                        "--plan-id",
+                        reviewed["plan_id"],
+                        "--yes",
+                        "--maintenance-confirmed",
+                    ],
+                )
+                result = json.loads(applied.output)
+                if failure in {"startup", "switch"}:
+                    assert applied.exit_code == 1, applied.output
+                    assert result["error"] == "service_start_failed"
+                    assert result["database_state"] == "ready"
+                    # The reported revision must match the reviewed plan and the stored
+                    # schema revision; keep the variable comparison instead of a hard-coded
+                    # "000" so a future schema bump cannot pass this failure path silently.
+                    assert result["revision"] == reviewed["target_revision"]
+                    with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as migrated:
+                        schema_revision = migrated.execute("SELECT version_num FROM pc_schema_revision").fetchone()
+                        assert schema_revision is not None
+                        assert schema_revision[0] == reviewed["target_revision"]
+                    assert adapter.manager_state() in {ManagerState.INACTIVE, ManagerState.FAILED}
+                    phase = "switching" if failure == "switch" else "start_failed"
+                    assert json.loads(controller.maintenance_path.read_text())["phase"] == phase
+                    if failure == "switch":
+                        assert adapter.inspect().definition == definition
+                    else:
+                        with socket.create_connection(("127.0.0.1", port), timeout=2):
+                            pass
+                else:
+                    assert applied.exit_code == 0, f"{applied.output}\n{applied.exception!r}"
+                    assert result["server_ready"] is True
+                    assert result["backup_state"] == "completed"
+                    assert result["backup_ref"] and Path(result["backup_ref"]).is_file()
+            if failure in {"startup", "switch"}:
+                before = database.read_bytes()
+                with server_settings_context(env_file=environment) as settings:
+                    assert deployment_runner(settings).verify().state == "ready"
+                assert database.read_bytes() == before
+                # Recovery starts the verified registration without another
+                # migration apply or backup.
+                assert controller.start().ok, _failure_diagnostics(adapter, tmp_path)
+            installed = adapter.inspect().definition
+            assert installed is not None
+            assert installed.python_executable == service_python_executable()
+            assert installed.package_version == version("powercontext")
+            if not originally_running:
+                assert adapter.manager_state() in {ManagerState.INACTIVE, ManagerState.FAILED}
+                assert controller.maintenance_path.exists()
+                assert controller.start().ok, _failure_diagnostics(adapter, tmp_path)
+            assert controller.status().ok, _failure_diagnostics(adapter, tmp_path)
+            assert not controller.maintenance_path.exists()
+            retained = client.get(f"/v1/scopes/{scope_id}")
+            assert retained.is_success, retained.text
+            assert retained.json()["title"] == "Installed service upgrade"
+            assert client.get("/health/ready").status_code == 200
+    finally:
+        _capture_native_failure(adapter, tmp_path)
+        with suppress(Exception):
+            controller.uninstall()
+        _cleanup(adapter)
+
+
+@contextmanager
+def _native_upgrade_fault(
+    adapter: NativeServiceAdapter, port: int, failure: str | None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    with ExitStack() as resources, monkeypatch.context() as fault:
+        if failure == "startup":
+            native_start = adapter.start
+
+            def occupy_then_start(*, reload_definition: bool) -> None:
+                # Bind after migration and stopped checks, then let the actual
+                # native manager attempt to start the registered executable.
+                resources.enter_context(_occupy_service_port(port))
+                native_start(reload_definition=reload_definition)
+
+            fault.setattr(adapter, "start", occupy_then_start)
+        elif failure == "switch":
+            native_replace = os.replace
+
+            def fail_definition_replace(source: str | os.PathLike[str], destination: str | os.PathLike[str]) -> None:
+                if Path(destination) == adapter.artifact_path:
+                    raise OSError(errno.ENOSPC, "Test registration storage is full")
+                native_replace(source, destination)
+
+            fault.setattr(os, "replace", fail_definition_replace)
+        yield
+
+
+@contextmanager
+def _occupy_service_port(port: int) -> Iterator[None]:
+    # Accept and close probe connections so repeated liveness checks cannot fill
+    # the backlog and turn a live port conflict into a connection timeout.
+    with TCPServer(("127.0.0.1", port), BaseRequestHandler, bind_and_activate=False) as listener:
+        # Reuse the stopped server's port while its connections remain in TIME_WAIT.
+        listener.allow_reuse_address = sys.platform != "win32"
+        listener.server_bind()
+        listener.server_activate()
+        thread = Thread(target=listener.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            listener.shutdown()
+            thread.join()
+
+
+def _native_migration_command(cli, environment: Path, action: str, *options: str) -> dict[str, Any]:
+    result = CliRunner().invoke(
+        cli, ["server", "db-migrate", action, "--env-file", str(environment), "--manage-service", *options]
+    )
+    assert result.exit_code == 0, f"{result.output}\n{result.exception!r}"
+    return json.loads(result.output)
+
+
+def test_native_stopped_service_registration_updates_without_starting(tmp_path: Path) -> None:
+    """Updating a stopped registration must leave activation to an explicit start."""
+
+    adapter = _native_adapter(suffix="stopped-upgrade")
+    controller = ServiceController(adapter)
+    environment = _environment_file(tmp_path)
+    try:
+        assert controller.install(env_file=environment).ok
+        original = adapter.inspect().definition
+        assert original is not None and original.env_file is not None
+        controller.stop()
+        assert adapter.manager_state() is ManagerState.INACTIVE
+        assert controller.maintenance_path.exists()
+
+        # Keep the same valid configuration and permissions while changing its
+        # protected identity, as an upgrade may update the deployment file.
+        environment.write_text(environment.read_text(encoding="utf-8") + "# upgraded registration\n", encoding="utf-8")
+        controller.install(env_file=environment)
+        updated = adapter.inspect().definition
+        assert updated is not None and updated.env_file is not None
+        assert updated.env_file.path == original.env_file.path
+        assert updated.env_file != original.env_file
+        assert adapter.manager_state() is ManagerState.INACTIVE
+        assert controller.maintenance_path.exists()
+
+        controller.install(env_file=environment)
+        assert adapter.inspect().definition == updated
+        # Cross the native restart-policy boundary to catch accidental
+        # enablement during either registration update or its idempotent retry.
+        time.sleep(6)
+        assert adapter.manager_state() is ManagerState.INACTIVE
+        assert controller.maintenance_path.exists()
+        loaded = adapter.loaded_registration()
+        if isinstance(adapter, LaunchdUserAdapter):
+            assert loaded.state is ManagerOwnershipState.NOT_LOADED
+        else:
+            assert loaded.state is ManagerOwnershipState.OWNED
+            assert loaded.definition == updated
+
+        assert controller.start().ok
+        assert not controller.maintenance_path.exists()
+        loaded = adapter.loaded_registration()
+        assert loaded.state is ManagerOwnershipState.OWNED
+        assert loaded.definition == updated
+        assert adapter.manager_state() is ManagerState.ACTIVE
+    finally:
+        _capture_native_failure(adapter, tmp_path)
+        with suppress(Exception):
+            controller.uninstall()
         _cleanup(adapter)
 
 
@@ -265,6 +724,148 @@ def test_native_service_rejects_foreign_registration(tmp_path: Path) -> None:
         _remove_foreign_registration(adapter)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="systemd user-service isolation is Linux-specific")
+def test_native_linux_lifecycle_does_not_touch_an_unrelated_user_service(tmp_path: Path) -> None:
+    adapter = _native_adapter()
+    controller = ServiceController(adapter)
+    environment = _environment_file(tmp_path)
+    unrelated = f"powercontext-unrelated-{uuid.uuid4().hex}.service"
+
+    def unrelated_active() -> bool:
+        result = subprocess.run(
+            ["systemctl", "--user", "is-active", unrelated],  # noqa: S607 - native manager command
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return result.returncode == 0 and result.stdout.strip() == "active"
+
+    try:
+        _run("systemd-run", "--user", f"--unit={unrelated}", "/bin/sleep", "300")
+        _wait_for(unrelated_active)
+
+        assert controller.install(env_file=environment).ok
+        stopped = controller.stop()
+        assert stopped.manager is ManagerState.INACTIVE
+        assert unrelated_active()
+
+        removed = controller.uninstall()
+        assert removed.registration is RegistrationState.NOT_INSTALLED
+        assert unrelated_active()
+    finally:
+        _capture_native_failure(adapter, tmp_path)
+        with suppress(Exception):
+            controller.uninstall()
+        _cleanup(adapter)
+        _run_ignoring_failure("systemctl", "--user", "stop", unrelated)
+        _run_ignoring_failure("systemctl", "--user", "reset-failed", unrelated)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="systemd user-service recovery is Linux-specific")
+def test_native_linux_service_recovers_after_external_stop(tmp_path: Path) -> None:
+    adapter = _native_adapter()
+    controller = ServiceController(adapter)
+    environment = _environment_file(tmp_path)
+
+    try:
+        installed = controller.install(env_file=environment)
+        assert installed.ok, f"{installed}\n\n{_failure_diagnostics(adapter, tmp_path)}"
+
+        # Simulate an external stop (for example, a service manager action or
+        # another local control surface). The controller must not mistake this
+        # for ownership loss, and recovery must use the registered definition.
+        adapter.stop()
+        assert adapter.manager_state() in {ManagerState.INACTIVE, ManagerState.FAILED}
+
+        recovered = controller.start()
+        assert recovered.ok, f"{recovered}\n\n{_failure_diagnostics(adapter, tmp_path)}"
+        assert recovered.manager is ManagerState.ACTIVE
+        assert not controller.maintenance_path.exists()
+    finally:
+        _capture_native_failure(adapter, tmp_path)
+        with suppress(Exception):
+            controller.uninstall()
+        _cleanup(adapter)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="systemd user-service support is Linux-specific")
+def test_native_linux_unavailable_user_manager_is_reported_without_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing user bus is actionable and never becomes a system-service fallback."""
+
+    if shutil.which("systemctl") is None:
+        pytest.skip("systemctl is not installed")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime / 'missing-bus'}")
+    adapter = SystemdUserAdapter(
+        config_home=tmp_path / "config",
+        identifier=f"powercontext-native-unavailable-{uuid.uuid4().hex}.service",
+    )
+
+    manager_probe = subprocess.run(
+        ["systemctl", "--user", "show-environment"],  # noqa: S607 - intentional unavailable-manager probe
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert manager_probe.returncode != 0
+
+    support, detail = adapter.support()
+
+    assert support is SupportState.UNSUPPORTED
+    assert "no available systemd user manager" in detail
+    assert not adapter.artifact_path.exists()
+    assert not (Path("/etc/systemd/system") / adapter.identifier).exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="systemd user-session behavior is Linux-specific")
+def test_native_linux_user_session_scope_preserves_linger_and_system_boundary(tmp_path: Path) -> None:
+    """Login activation is user-scoped and does not alter logout/linger policy."""
+
+    if shutil.which("loginctl") is None:
+        pytest.skip("loginctl is not installed")
+    adapter = _native_adapter(suffix="session-boundary")
+    controller = ServiceController(adapter)
+    environment = _environment_file(tmp_path)
+    system_unit = Path("/etc/systemd/system") / adapter.identifier
+    initial_linger = _user_linger_state()
+    assert not system_unit.exists()
+
+    try:
+        installed = controller.install(env_file=environment)
+        assert installed.ok, f"{installed}\n\n{_failure_diagnostics(adapter, tmp_path)}"
+
+        unit = adapter.artifact_path.read_text(encoding="utf-8")
+        assert adapter.artifact_path.parent.name == "user"
+        assert adapter.artifact_path.parent.parent.name == "systemd"
+        assert "WantedBy=default.target" in unit
+        assert not system_unit.exists()
+        enabled_link = adapter.artifact_path.parent / "default.target.wants" / adapter.identifier
+        assert enabled_link.is_symlink()
+        assert enabled_link.resolve() == adapter.artifact_path.resolve()
+        assert _user_linger_state() == initial_linger
+
+        controller.stop()
+        assert adapter.manager_state() is ManagerState.INACTIVE
+        assert enabled_link.is_symlink()
+        assert _user_linger_state() == initial_linger
+
+        assert controller.start().ok, _failure_diagnostics(adapter, tmp_path)
+        assert adapter.manager_state() is ManagerState.ACTIVE
+    finally:
+        _capture_native_failure(adapter, tmp_path)
+        with suppress(Exception):
+            controller.uninstall()
+        _cleanup(adapter)
+        assert not system_unit.exists()
+        assert _user_linger_state() == initial_linger
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="launchd retry classification is macOS-specific")
 def test_native_service_retry_and_exit_classification(tmp_path: Path) -> None:
     adapter = _native_adapter(suffix="retry")
@@ -306,7 +907,10 @@ def test_native_service_retry_and_exit_classification(tmp_path: Path) -> None:
     try:
         _run("launchctl", "enable", f"gui/{_current_uid()}/{adapter.identifier}")
         _run("launchctl", "bootstrap", f"gui/{_current_uid()}", str(adapter.artifact_path))
-        _wait_for(lambda: not token.exists() and _attempt_count(state) == 3, timeout=20)
+        # launchd enforces a 10s minimum respawn throttle regardless of the
+        # requested ThrottleInterval, so three attempts and the token removal
+        # that follows the last failure span roughly 20s on an idle runner.
+        _wait_for(lambda: not token.exists() and _attempt_count(state) == 3, timeout=60)
         _wait_for(lambda: adapter.manager_state() is ManagerState.INACTIVE)
 
         assert adapter.manager_state() is ManagerState.INACTIVE
@@ -660,6 +1264,11 @@ def _run(*arguments: str) -> subprocess.CompletedProcess[str]:
         timeout=30,
         check=True,
     )
+
+
+def _user_linger_state() -> str:
+    result = _run("loginctl", "show-user", str(os.getuid()), "--property=Linger", "--value")
+    return result.stdout.strip()
 
 
 def _run_ignoring_failure(*arguments: str) -> None:

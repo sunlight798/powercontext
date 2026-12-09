@@ -1,0 +1,69 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Only the packaged main window can use typed connection, Scope, diagnostics and constrained Ops commands.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:webview:allow-set-webview-zoom",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        {
+          "url": "https://github.com/oceanbase/powercontext/blob/master/desktop/README.md"
+        },
+        {
+          "url": "https://github.com/oceanbase/powercontext/blob/master/desktop/README.zh.md"
+        },
+        {
+          "url": "https://github.com/oceanbase/powercontext/issues"
+        }
+      ]
+    },
+    "core:window:allow-close",
+    "core:window:allow-minimize",
+    "core:window:allow-start-dragging",
+    "core:window:allow-toggle-maximize",
+    "allow-foundation-info",
+    "allow-set-menu-language",
+    "allow-desktop-login",
+    "allow-notify-connection-lost",
+    "allow-connect-local-server",
+    "allow-remember-memory",
+    "allow-search-memory",
+    "allow-atomic-memory-entry",
+    "allow-cancel-memory-reads",
+    "allow-observe-runtime-liveness",
+    "allow-observe-runtime-capabilities",
+    "allow-probe-runtime-readiness",
+    "allow-cancel-runtime-reads",
+    "allow-get-stats",
+    "allow-cancel-stats-reads",
+    "allow-desktop-state",
+    "allow-save-profile",
+    "allow-remove-profile",
+    "allow-check-connection",
+    "allow-retry-connection",
+    "allow-probe-readiness",
+    "allow-disconnect",
+    "allow-invalidate-profile",
+    "allow-list-scopes",
+    "allow-cancel-scope-reads",
+    "allow-default-scope",
+    "allow-select-scope",
+    "allow-session-summary",
+    "allow-reset-session-observations",
+    "allow-preview-session-diagnostics",
+    "allow-ops-references",
+    "allow-ops-inspect",
+    "allow-ops-config-validate",
+    "allow-ops-preflight",
+    "allow-ops-apply",
+    "allow-ops-operation-status",
+    "allow-ops-cancel",
+    "allow-ops-resume",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}
